@@ -59,7 +59,7 @@ func openClickHouse(openCtx context.Context) (driver.Conn, error) {
 		return nil, fmt.Errorf("connect to ClickHouse after 10 attempts: %w", pingErr)
 	}
 
-	for _, ddl := range []string{candlesDDL, securitiesDDL, securitiesInfoDDL, tradesDDL, quotesDDL} {
+	for _, ddl := range []string{candlesDDL, securitiesDDL, securitiesInfoDDL, securitiesInfoHistoryDDL, tradesDDL, quotesDDL, securitiesCurrencyAlter} {
 		if err := conn.Exec(openCtx, ddl); err != nil {
 			_ = conn.Close()
 			return nil, fmt.Errorf("initialize ClickHouse schema: %w", err)

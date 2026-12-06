@@ -783,6 +783,8 @@ func securitiesFromGRPC(items []commands.Security) []Security {
 			PointCost:  item.PointCost,
 			SecType:    item.SecType,
 			QuotesType: item.QuotesType,
+			Currency:   item.Currency,
+			CurrencyID: item.CurrencyID,
 		})
 	}
 	return out

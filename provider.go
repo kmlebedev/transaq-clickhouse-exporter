@@ -91,6 +91,8 @@ type Security struct {
 	PointCost  float64
 	SecType    string
 	QuotesType int
+	Currency   string
+	CurrencyID string
 }
 
 // Symbol identifies a security on a board: the stable key across sessions.

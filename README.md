@@ -63,6 +63,12 @@
 
 Пример сбора ОФЗ: `EXPORT_SEC_BOARDS=TQCB,TQOB EXPORT_SEC_CODES=ALL EXPORT_SEC_INFO_NAMES=ALL EXPORT_ALL_TRADES=ALL`.
 
+## Облигации: валюта и история `sec_info`
+
+- `transaq_securities` теперь хранит `currency` (валюта номинала из каталога) и `currencyid` (валюта расчётов режима). Это отличает валютные выпуски от рублёвых: `sec_info.currencyid` у валютных бумаг приходит как `RUB` и для этой задачи не годится.
+- `transaq_securities_info` остаётся текущим снимком, а `transaq_securities_info_history` — append-only история тех же 28 полей с `loaded_at` (`DateTime('Europe/Moscow')`). История позволяет доказать свежесть и увидеть смену `coupon_date`/`coupon_value`, но не заменяет полный график.
+- Полного графика купонов, амортизации и оферт в Transaq нет: `sec_info` отдаёт только следующий купон (`coupon_date`, `coupon_value`, `coupon_period`), `mat_date` и `facevalue`; `buyback*`, `put_call` и `accruedint` в native-пути остаются нулевыми/непроверенными. Для фактической доходности с амортизацией/офертами нужен отдельный источник графика.
+
 ## Ограничения native-бэкенда
 
 - Каталог native фиксируется на момент `Dial` (полная загрузка сессии). Инструменты,
