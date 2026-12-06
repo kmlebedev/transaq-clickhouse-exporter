@@ -9,10 +9,10 @@ import (
 	"sync"
 	"time"
 
-	"github.com/kmlebedev/txmlconnector/native"
-	"github.com/kmlebedev/txmlconnector/native/model"
-	"github.com/kmlebedev/txmlconnector/native/records"
-	"github.com/kmlebedev/txmlconnector/native/xmlcompat"
+	"github.com/kmlebedev/txmlconnector-native/native"
+	"github.com/kmlebedev/txmlconnector-native/native/model"
+	"github.com/kmlebedev/txmlconnector-native/native/records"
+	"github.com/kmlebedev/txmlconnector-native/native/xmlcompat"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -456,6 +456,8 @@ func securityFromModel(sec model.Security) Security {
 		PointCost:  sec.PointCost,
 		SecType:    sec.SecType,
 		QuotesType: sec.QuotesType,
+		Currency:   sec.Currency,
+		CurrencyID: sec.CurrencyID,
 	}
 }
 

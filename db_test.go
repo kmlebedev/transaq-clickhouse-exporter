@@ -14,7 +14,9 @@ import (
 type recordingConn struct {
 	driver.Conn
 	query     string
+	queries   []string
 	batch     *recordingBatch
+	batches   []*recordingBatch
 	asyncArgs []any
 }
 
@@ -35,7 +37,9 @@ func (conn *recordingConn) PrepareBatch(
 	_ ...driver.PrepareBatchOption,
 ) (driver.Batch, error) {
 	conn.query = stringQuery
+	conn.queries = append(conn.queries, stringQuery)
 	conn.batch = &recordingBatch{}
+	conn.batches = append(conn.batches, conn.batch)
 	return conn.batch, nil
 }
 
@@ -120,7 +124,38 @@ func TestInsertQuotesUsesOneBatchForWholeMessage(t *testing.T) {
 	}
 }
 
-func TestInsertSecInfoPassesOneValuePerColumn(t *testing.T) {
+func TestInsertSecuritiesCarriesCurrency(t *testing.T) {
+	previousConnect := connect
+	recorder := &recordingConn{}
+	connect = recorder
+	defer func() { connect = previousConnect }()
+
+	err := insertSecurities(context.Background(), []Security{{
+		SecID: 1, SecCode: "RU000A1056U0", Board: "TQCB", SecType: "BOND",
+		Currency: "USD", CurrencyID: "RUB",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recorder.query != ChSecuritiesInsertQuery {
+		t.Fatalf("query = %q", recorder.query)
+	}
+	if recorder.batch == nil || len(recorder.batch.rows) != 1 {
+		t.Fatalf("rows = %+v, want 1", recorder.batch)
+	}
+	row := recorder.batch.rows[0]
+	if len(row) != 15 {
+		t.Fatalf("securities columns = %d, want 15", len(row))
+	}
+	if row[13] != "USD" || row[14] != "RUB" {
+		t.Fatalf("currency columns = %v/%v, want USD/RUB", row[13], row[14])
+	}
+	if !recorder.batch.sent {
+		t.Fatal("securities batch was not sent")
+	}
+}
+
+func TestInsertSecInfoWritesCurrentAndHistory(t *testing.T) {
 	previousConnect := connect
 	recorder := &recordingConn{}
 	connect = recorder
@@ -138,17 +173,55 @@ func TestInsertSecInfoPassesOneValuePerColumn(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if recorder.query != ChSecInfoInsertQuery {
-		t.Fatalf("query = %q", recorder.query)
+	if len(recorder.queries) != 2 || len(recorder.batches) != 2 {
+		t.Fatalf("queries = %v, want current + history", recorder.queries)
 	}
-	if recorder.batch == nil || len(recorder.batch.rows) != 1 {
-		t.Fatalf("rows = %+v, want 1", recorder.batch)
+	if recorder.queries[0] != ChSecInfoInsertQuery || recorder.queries[1] != ChSecInfoHistoryInsertQuery {
+		t.Fatalf("queries = %v", recorder.queries)
 	}
-	if len(recorder.batch.rows[0]) != 28 {
-		t.Fatalf("sec_info columns = %d, want 28", len(recorder.batch.rows[0]))
+	current, history := recorder.batches[0], recorder.batches[1]
+	if len(current.rows) != 1 || len(history.rows) != 1 {
+		t.Fatalf("rows current/history = %d/%d, want 1/1", len(current.rows), len(history.rows))
 	}
-	if !recorder.batch.sent {
-		t.Fatal("sec_info batch was not sent")
+	if len(current.rows[0]) != 28 {
+		t.Fatalf("sec_info columns = %d, want 28", len(current.rows[0]))
+	}
+	if len(history.rows[0]) != 29 {
+		t.Fatalf("history columns = %d, want 29 (loaded_at + sec_info)", len(history.rows[0]))
+	}
+	if _, ok := history.rows[0][0].(time.Time); !ok {
+		t.Fatalf("history loaded_at = %T, want time.Time", history.rows[0][0])
+	}
+	if !current.sent || !history.sent {
+		t.Fatal("sec_info current/history batch was not sent")
+	}
+}
+
+func TestSchemaHasCurrencyAndSecInfoHistory(t *testing.T) {
+	for _, want := range []string{
+		"currency String",
+		"currencyid String",
+	} {
+		if !strings.Contains(securitiesDDL, want) {
+			t.Fatalf("securities DDL missing %q:\n%s", want, securitiesDDL)
+		}
+	}
+	for _, want := range []string{
+		"ADD COLUMN IF NOT EXISTS currency String",
+		"ADD COLUMN IF NOT EXISTS currencyid String",
+	} {
+		if !strings.Contains(securitiesCurrencyAlter, want) {
+			t.Fatalf("securities migration missing %q:\n%s", want, securitiesCurrencyAlter)
+		}
+	}
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS transaq_securities_info_history",
+		"loaded_at DateTime('Europe/Moscow')",
+		"ENGINE = MergeTree",
+	} {
+		if !strings.Contains(securitiesInfoHistoryDDL, want) {
+			t.Fatalf("history DDL missing %q:\n%s", want, securitiesInfoHistoryDDL)
+		}
 	}
 }
 

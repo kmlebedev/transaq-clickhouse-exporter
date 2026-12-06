@@ -6,11 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/kmlebedev/txmlconnector/native"
-	"github.com/kmlebedev/txmlconnector/native/model"
-	"github.com/kmlebedev/txmlconnector/native/records"
-	"github.com/kmlebedev/txmlconnector/native/wire"
-	"github.com/kmlebedev/txmlconnector/native/xmlcompat"
+	"github.com/kmlebedev/txmlconnector-native/native"
+	"github.com/kmlebedev/txmlconnector-native/native/model"
+	"github.com/kmlebedev/txmlconnector-native/native/records"
+	"github.com/kmlebedev/txmlconnector-native/native/wire"
+	"github.com/kmlebedev/txmlconnector-native/native/xmlcompat"
 )
 
 func testNativeCatalog() *records.Catalog {
@@ -180,6 +180,16 @@ func TestNativeSessionNormalizeEvents(t *testing.T) {
 	unknown, ok := session.normalize(model.UnknownRecord{Tag: 0x99, Offset: 3})
 	if !ok || unknown.(UnknownEvent).Tag != 0x99 {
 		t.Fatalf("unknown = %+v", unknown)
+	}
+}
+
+func TestSecurityFromModelCarriesCurrency(t *testing.T) {
+	got := securityFromModel(model.Security{
+		SecID: 1, SecCode: "RU000A1056U0", Board: "TQCB",
+		Currency: "USD", CurrencyID: "RUB",
+	})
+	if got.Currency != "USD" || got.CurrencyID != "RUB" {
+		t.Fatalf("currency = %q/%q, want USD/RUB", got.Currency, got.CurrencyID)
 	}
 }
 

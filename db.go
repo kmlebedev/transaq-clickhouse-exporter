@@ -11,16 +11,17 @@ import (
 )
 
 const (
-	EnvKeyLogLevel          = "LOG_LEVEL"
-	ExportCandleCount       = 0
-	tradeTimeLayout         = "02.01.2006 15:04:05"
-	dateLayout              = "02.01.2006" // DD.MM.YYYY
-	tableTimeLayout         = "2006-01-02 15:04:05"
-	ChCandlesInsertQuery    = "INSERT INTO transaq_candles"
-	ChSecuritiesInsertQuery = "INSERT INTO transaq_securities"
-	ChTradesInsertQuery     = "INSERT INTO transaq_trades"
-	ChSecInfoInsertQuery    = "INSERT INTO transaq_securities_info"
-	ChQuotesInsert          = "INSERT INTO transaq_quotes"
+	EnvKeyLogLevel              = "LOG_LEVEL"
+	ExportCandleCount           = 0
+	tradeTimeLayout             = "02.01.2006 15:04:05"
+	dateLayout                  = "02.01.2006" // DD.MM.YYYY
+	tableTimeLayout             = "2006-01-02 15:04:05"
+	ChCandlesInsertQuery        = "INSERT INTO transaq_candles"
+	ChSecuritiesInsertQuery     = "INSERT INTO transaq_securities"
+	ChTradesInsertQuery         = "INSERT INTO transaq_trades"
+	ChSecInfoInsertQuery        = "INSERT INTO transaq_securities_info"
+	ChSecInfoHistoryInsertQuery = "INSERT INTO transaq_securities_info_history"
+	ChQuotesInsert              = "INSERT INTO transaq_quotes"
 
 	candlesDDL = `CREATE TABLE IF NOT EXISTS transaq_candles (
 		date   DateTime('Europe/Moscow'),
@@ -47,9 +48,18 @@ const (
         lotdivider UInt16,
 		point_cost Float32,
 		sectype String,
-		quotestype UInt8
+		quotestype UInt8,
+		currency String,
+		currencyid String
 	) ENGINE = ReplacingMergeTree()
 	ORDER BY (seccode, instrclass, board, market, sectype, quotestype)`
+
+	// currency/currencyid appeared after the first live table was created; the
+	// migration keeps old rows (empty currency) and the next catalog snapshot
+	// fills them.
+	securitiesCurrencyAlter = `ALTER TABLE transaq_securities
+		ADD COLUMN IF NOT EXISTS currency String AFTER quotestype,
+		ADD COLUMN IF NOT EXISTS currencyid String AFTER currency`
 
 	tradesDDL = `CREATE TABLE IF NOT EXISTS transaq_trades (
 		time   DateTime('Europe/Moscow'),
@@ -65,8 +75,7 @@ const (
 	) ENGINE = ReplacingMergeTree()
 	ORDER BY (secid, board, sec_code, trade_no, time, buy_sell)`
 
-	securitiesInfoDDL = `CREATE TABLE IF NOT EXISTS transaq_securities_info (
-		secid   UInt16,
+	securitiesInfoColumns = `secid   UInt16,
 		sec_name String,
 		sec_code FixedString(16),
 		market UInt8,
@@ -93,9 +102,21 @@ const (
 		regnumber String,
 		buybackprice Float32,
 		buybackdate DateTime('Europe/Moscow'),
-		currencyid String
+		currencyid String`
+
+	securitiesInfoDDL = `CREATE TABLE IF NOT EXISTS transaq_securities_info (` +
+		securitiesInfoColumns + `
 	) ENGINE = ReplacingMergeTree()
 	ORDER BY (sec_code, market, regnumber, isin)`
+
+	// Append-only history: the current table keeps only the latest row per
+	// (sec_code, market, regnumber, isin), so without this table the source
+	// freshness and the evolution of coupon_date/accruedint cannot be audited.
+	securitiesInfoHistoryDDL = `CREATE TABLE IF NOT EXISTS transaq_securities_info_history (
+		loaded_at DateTime('Europe/Moscow'),
+		` + securitiesInfoColumns + `
+	) ENGINE = MergeTree()
+	ORDER BY (sec_code, market, regnumber, isin, loaded_at)`
 
 	quotesDDL = `CREATE TABLE IF NOT EXISTS transaq_quotes (
         time 	 DateTime('Europe/Moscow'),
@@ -176,7 +197,9 @@ func insertSecurities(insertCtx context.Context, items []Security) error {
 			uint16(sec.LotDivider),
 			float32(sec.PointCost),
 			sec.SecType,
-			uint8(sec.QuotesType)); err != nil {
+			uint8(sec.QuotesType),
+			sec.Currency,
+			sec.CurrencyID); err != nil {
 			log.Error(err)
 		}
 	}
@@ -338,13 +361,26 @@ func insertSecInfoRows(insertCtx context.Context, infos []SecInfo) error {
 		return fmt.Errorf("prepare sec_info batch: %w", err)
 	}
 	defer batch.Close()
+	history, err := connect.PrepareBatch(insertCtx, ChSecInfoHistoryInsertQuery)
+	if err != nil {
+		return fmt.Errorf("prepare sec_info history batch: %w", err)
+	}
+	defer history.Close()
+	loadedAt := time.Now().In(moscowLocation)
 	for _, info := range infos {
-		if err := batch.Append(secInfoArgs(info)...); err != nil {
+		args := secInfoArgs(info)
+		if err := batch.Append(args...); err != nil {
 			return fmt.Errorf("append sec_info %d: %w", info.SecID, err)
+		}
+		if err := history.Append(append([]any{loadedAt}, args...)...); err != nil {
+			return fmt.Errorf("append sec_info history %d: %w", info.SecID, err)
 		}
 	}
 	if err := batch.Send(); err != nil {
 		return fmt.Errorf("send sec_info batch: %w", err)
+	}
+	if err := history.Send(); err != nil {
+		return fmt.Errorf("send sec_info history batch: %w", err)
 	}
 	return nil
 }
