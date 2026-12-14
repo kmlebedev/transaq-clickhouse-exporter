@@ -338,3 +338,106 @@ func TestCheckSubscriptions(t *testing.T) {
 		}
 	}
 }
+
+func TestRunExporterSessionSubscribesOrderbookOnly(t *testing.T) {
+	previousConnect := connect
+	connect = &recordingConn{}
+	defer func() { connect = previousConnect }()
+
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "ALL")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+
+	cfg, err := loadExportConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	catalog := Catalog{Securities: []Security{
+		{SecID: 10, Active: true, SecCode: "TQCB1", Board: "TQCB", SecType: "BOND"},
+		{SecID: 15, Active: true, SecCode: "SBER", Board: "TQBR", SecType: "SHARE"},
+	}}
+	session := &catalogSession{catalog: catalog, subscribed: make(chan Subscription, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runExporterSession(ctx, session, cfg) }()
+
+	select {
+	case sub := <-session.subscribed:
+		if len(sub.AllTrades) != 0 || len(sub.Quotations) != 0 {
+			t.Fatalf("orderbook-only subscription has other feeds: %+v", sub)
+		}
+		if len(sub.Quotes) != 1 || sub.Quotes[0] != (Symbol{Board: "TQCB", SecCode: "TQCB1"}) {
+			t.Fatalf("subscription quotes = %+v", sub.Quotes)
+		}
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("orderbook subscription was not sent")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRunExporterReloadsOrderbookUniverseOnReconnect(t *testing.T) {
+	previousConnect := connect
+	connect = &recordingConn{}
+	defer func() { connect = previousConnect }()
+
+	path := filepath.Join(t.TempDir(), "orderbook.txt")
+	if err := os.WriteFile(path, []byte("TQCB:TQCB1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", path)
+
+	catalog := Catalog{Securities: []Security{
+		{SecID: 10, Active: true, SecCode: "TQCB1", Board: "TQCB", SecType: "BOND"},
+		{SecID: 11, Active: true, SecCode: "TQCB2", Board: "TQCB", SecType: "BOND"},
+	}}
+	firstSub := make(chan Subscription, 1)
+	secondSub := make(chan Subscription, 1)
+	provider := &fakeProvider{factory: func(attempt int) (Session, error) {
+		if attempt == 1 {
+			return &reloadCatalogSession{
+				catalogSession: catalogSession{catalog: catalog, subscribed: firstSub},
+				run: func(context.Context) error {
+					if err := os.WriteFile(path, []byte("TQCB:TQCB2\n"), 0o644); err != nil {
+						return err
+					}
+					return errors.New("session failed")
+				},
+			}, nil
+		}
+		return &reloadCatalogSession{
+			catalogSession: catalogSession{catalog: catalog, subscribed: secondSub},
+			run:            func(context.Context) error { return nil },
+		}, nil
+	}}
+	loader := newConfigLoader(loadExportConfig)
+	err := runExporterWithConfigLoader(context.Background(), provider, loader.Load, reconnectConfig{
+		RetryMin:           time.Millisecond,
+		RetryMax:           2 * time.Millisecond,
+		SessionStableAfter: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := <-firstSub
+	if len(first.Quotes) != 1 || first.Quotes[0] != (Symbol{Board: "TQCB", SecCode: "TQCB1"}) {
+		t.Fatalf("first quotes = %+v", first.Quotes)
+	}
+	second := <-secondSub
+	if len(second.Quotes) != 1 || second.Quotes[0] != (Symbol{Board: "TQCB", SecCode: "TQCB2"}) {
+		t.Fatalf("second quotes = %+v", second.Quotes)
+	}
+}

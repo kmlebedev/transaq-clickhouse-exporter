@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/kmlebedev/txmlconnector-native/native"
@@ -140,7 +141,9 @@ func nativeHistoryConcurrencyFromEnv() (int, error) {
 func init() { RegisterProvider(backendNative, newNativeProvider) }
 
 type nativeSession struct {
-	client nativeSessionClient
+	client    nativeSessionClient
+	sessionID string
+	seq       atomic.Uint64
 	// mu guards catalog, index and secBySymbol: the Run goroutine adds late
 	// securities while the catalog logger and sec_info read them.
 	mu          sync.RWMutex
@@ -157,8 +160,13 @@ func newNativeSession(client nativeSessionClient) (*nativeSession, error) {
 		return nil, errors.New("TRANSAQ native catalog is not loaded")
 	}
 	startup := nativeCatalog.Startup()
+	sessionID, err := newSessionID()
+	if err != nil {
+		return nil, err
+	}
 	session := &nativeSession{
 		client:      client,
+		sessionID:   sessionID,
 		secBySymbol: make(map[Symbol]records.SecNew),
 	}
 	for _, kind := range startup.CandleKinds {
@@ -187,14 +195,37 @@ func (s *nativeSession) Catalog() Catalog {
 }
 
 func (s *nativeSession) Subscribe(ctx context.Context, sub Subscription) error {
-	for _, batch := range chunkSymbols(sub.AllTrades, nativeSubscribeBatch) {
-		if err := s.client.Subscribe(ctx, native.Subscription{AllTrades: batch}); err != nil {
-			return fmt.Errorf("subscribe alltrades: %w", err)
-		}
+	if err := s.subscribeFeed(ctx, "alltrades", sub.AllTrades, func(batch []model.Symbol) native.Subscription {
+		return native.Subscription{AllTrades: batch}
+	}); err != nil {
+		return err
 	}
-	for _, batch := range chunkSymbols(sub.Quotations, nativeSubscribeBatch) {
-		if err := s.client.Subscribe(ctx, native.Subscription{Quotations: batch}); err != nil {
-			return fmt.Errorf("subscribe quotations: %w", err)
+	if err := s.subscribeFeed(ctx, "quotations", sub.Quotations, func(batch []model.Symbol) native.Subscription {
+		return native.Subscription{Quotations: batch}
+	}); err != nil {
+		return err
+	}
+	return s.subscribeFeed(ctx, "quotes", sub.Quotes, func(batch []model.Symbol) native.Subscription {
+		return native.Subscription{Quotes: batch}
+	})
+}
+
+func (s *nativeSession) subscribeFeed(ctx context.Context, feed string, symbols []Symbol, build func([]model.Symbol) native.Subscription) error {
+	batches := chunkSymbols(symbols, nativeSubscribeBatch)
+	if len(batches) == 0 {
+		return nil
+	}
+	if len(batches) > 1 {
+		log.Infof("TRANSAQ subscribe %s: %d symbols in %d batches (batch limit %d)", feed, len(symbols), len(batches), nativeSubscribeBatch)
+	} else {
+		log.Debugf("TRANSAQ subscribe %s: %d symbols in %d batch (batch limit %d)", feed, len(symbols), len(batches), nativeSubscribeBatch)
+	}
+	for i, batch := range batches {
+		if err := s.client.Subscribe(ctx, build(batch)); err != nil {
+			log.Errorf("TRANSAQ subscribe %s batch %d/%d failed (%d symbols, limit %d): %v",
+				feed, i+1, len(batches), len(batch), nativeSubscribeBatch, err)
+			return fmt.Errorf("subscribe %s batch %d/%d (%d of %d symbols, limit %d): %w",
+				feed, i+1, len(batches), len(batch), len(symbols), nativeSubscribeBatch, err)
 		}
 	}
 	return nil
@@ -340,10 +371,13 @@ func (s *nativeSession) addSecurities(items []model.Security) []Security {
 		sec := securityFromModel(item)
 		s.catalog.Securities = append(s.catalog.Securities, sec)
 		s.index.byID[sec.SecID] = sec
-		s.index.bySymbol[sec.Symbol()] = sec
-		if raw != nil {
-			if rec, ok := raw.Security(uint16(item.SecID)); ok {
-				s.secBySymbol[sec.Symbol()] = rec
+		symbol := sec.Symbol()
+		if _, known := s.index.bySymbol[symbol]; !known {
+			s.index.bySymbol[symbol] = sec
+			if raw != nil {
+				if rec, ok := raw.Security(uint16(item.SecID)); ok {
+					s.secBySymbol[symbol] = rec
+				}
 			}
 		}
 		added = append(added, sec)
@@ -355,6 +389,24 @@ func (s *nativeSession) symbolByID(secID int) (Symbol, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.index.symbolByID(secID)
+}
+
+// quotesSymbol resolves the stable (board, sec_code) identity through the
+// session catalog first; secid is session-local and late catalog updates never
+// rewrite an already known identity. Raw event fields are a fallback only when
+// both parts are non-empty, so an unknown symbol never yields an empty key.
+func (s *nativeSession) quotesSymbol(event *model.Quotes) (Symbol, bool) {
+	if symbol, ok := s.symbolByID(int(event.SecID)); ok {
+		return symbol, true
+	}
+	board := event.Board
+	if board == "" {
+		board = event.Symbol.Board
+	}
+	if board == "" || event.Symbol.SecCode == "" {
+		return Symbol{}, false
+	}
+	return Symbol{Board: board, SecCode: event.Symbol.SecCode}, true
 }
 
 func (s *nativeSession) normalize(event model.Event) (Event, bool) {
@@ -374,6 +426,12 @@ func (s *nativeSession) normalize(event model.Event) (Event, bool) {
 			ReceivedAt:   time.Now(),
 		}, true
 	case *model.Quotes:
+		symbol, ok := s.quotesSymbol(event)
+		if !ok {
+			log.Debugf("TRANSAQ quotes for unknown symbol secid=%d board=%q sec_code=%q dropped",
+				event.SecID, event.Board, event.Symbol.SecCode)
+			return nil, false
+		}
 		levels := make([]QuoteLevel, 0, len(event.Levels))
 		for _, level := range event.Levels {
 			yield := 0
@@ -388,12 +446,18 @@ func (s *nativeSession) normalize(event model.Event) (Event, bool) {
 				Sell:   level.Sell,
 			})
 		}
+		now := time.Now().UTC()
+		sessionID, seq, observedAt, recvTS := quoteMeta(s.sessionID, s.seq.Add(1), now)
 		return QuotesEvent{
-			SecID:   int(event.SecID),
-			Board:   event.Board,
-			SecCode: event.Symbol.SecCode,
-			Time:    time.Now().In(moscowLocation),
-			Levels:  levels,
+			SessionID:  sessionID,
+			Seq:        seq,
+			ObservedAt: observedAt,
+			RecvTS:     recvTS,
+			SecID:      int(event.SecID),
+			Board:      symbol.Board,
+			SecCode:    symbol.SecCode,
+			Time:       now.In(moscowLocation),
+			Levels:     levels,
 		}, true
 	case *model.Quotation:
 		normalized := QuotationEvent{

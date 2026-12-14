@@ -379,3 +379,134 @@ func TestGRPCSessionConsumesPortfolioUpdates(t *testing.T) {
 	}
 	t.Fatal("каталог из PortfolioUpdates не собран")
 }
+
+func TestGRPCSessionSubscribeSendsQuotes(t *testing.T) {
+	rpc := newFakeConnectServiceClient()
+	client := readyGRPCClient(rpc)
+	provider := newGRPCTestProvider(t, client)
+	session, err := provider.Open(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	if err := session.(Subscriber).Subscribe(context.Background(), Subscription{
+		Quotes: []Symbol{{Board: "TQBR", SecCode: "SBER"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	command := rpc.lastCommand()
+	if !strings.Contains(command, `id="subscribe"`) || !strings.Contains(command, "<quotes>") ||
+		!strings.Contains(command, "<secid>1</secid>") {
+		t.Fatalf("quotes subscribe command = %q", command)
+	}
+}
+
+func TestGRPCSessionQuotesIdentityMetadataAndUnknownDropped(t *testing.T) {
+	client := readyGRPCClient(newFakeConnectServiceClient())
+	provider := newGRPCTestProvider(t, client)
+	session, err := provider.Open(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := make(chan Event, 32)
+	go func() {
+		_ = session.Run(ctx, func(event Event) error {
+			events <- event
+			return nil
+		})
+	}()
+
+	send := func(secID int, board, code string) {
+		client.QuotesChan <- commands.Quotes{Items: []commands.Quote{{
+			SecId: secID, Board: board, SecCode: code, Price: 100, Buy: 1,
+		}}}
+	}
+	var got []QuotesEvent
+	waitQuotes := func(n int) []QuotesEvent {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for len(got) < n {
+			select {
+			case event := <-events:
+				if quotes, ok := event.(QuotesEvent); ok {
+					got = append(got, quotes)
+				}
+			case <-deadline:
+				t.Fatalf("quotes events = %d, want %d: %+v", len(got), n, got)
+			}
+		}
+		return got
+	}
+
+	// Catalog identity must win over conflicting fields in the callback.
+	send(1, "TQBR", "WRONG")
+	waitQuotes(1)
+	send(1, "TQBR", "WRONG")
+	waitQuotes(2)
+	// Unknown secid without identity must not emit an empty-key event.
+	send(999, "", "")
+	// The next known quote proves the unknown callback did not emit or stall.
+	send(1, "TQBR", "SBER")
+	waitQuotes(3)
+	time.Sleep(30 * time.Millisecond)
+	select {
+	case event := <-events:
+		if quotes, ok := event.(QuotesEvent); ok {
+			t.Fatalf("extra quotes event: %+v", quotes)
+		}
+	default:
+	}
+
+	sessionID := got[0].SessionID
+	if !validUUID4(sessionID) {
+		t.Fatalf("session_id = %q, want UUID v4", sessionID)
+	}
+	for i, event := range got {
+		if event.SessionID != sessionID {
+			t.Fatalf("event %d session_id = %q, want %q", i, event.SessionID, sessionID)
+		}
+		if event.Seq != uint64(i+1) {
+			t.Fatalf("event %d seq = %d, want %d", i, event.Seq, i+1)
+		}
+		if event.Board != "TQBR" || event.SecCode != "SBER" {
+			t.Fatalf("event %d identity = %s:%s, want TQBR:SBER", i, event.Board, event.SecCode)
+		}
+		if event.ObservedAt.Location() != time.UTC || event.RecvTS.Location() != time.UTC {
+			t.Fatalf("event %d timestamps not UTC: %v / %v", i, event.ObservedAt, event.RecvTS)
+		}
+		if event.ObservedAt.Nanosecond()%int(time.Millisecond) != 0 || event.RecvTS.Nanosecond()%int(time.Microsecond) != 0 {
+			t.Fatalf("event %d timestamp precision: %v / %v", i, event.ObservedAt, event.RecvTS)
+		}
+		if len(event.Levels) != 1 || event.Levels[0].Price != 100 || event.Levels[0].Buy != 1 {
+			t.Fatalf("event %d levels = %+v", i, event.Levels)
+		}
+	}
+}
+
+func TestGRPCLateCatalogKeepsIdentity(t *testing.T) {
+	client := newTestTCClient(newFakeConnectServiceClient())
+	session := newGRPCSession(client)
+	session.addSecurities([]Security{{SecID: 1, Board: "TQBR", SecCode: "SBER"}})
+	// Repeated/late catalog must not rewrite the stable identity of secid 1.
+	session.addSecurities([]Security{{SecID: 1, Board: "TQOB", SecCode: "OTHER"}})
+	// A new session-local secid for the same board:sec_code keeps that identity.
+	session.addSecurities([]Security{{SecID: 2, Board: "TQBR", SecCode: "SBER"}})
+
+	session.pushQuotes(commands.Quotes{Items: []commands.Quote{{SecId: 1, Board: "TQOB", SecCode: "OTHER", Price: 1, Buy: 1}}})
+	session.pushQuotes(commands.Quotes{Items: []commands.Quote{{SecId: 2, Price: 2, Buy: 1}}})
+	for i, wantSeq := range []uint64{1, 2} {
+		event, ok := session.events.Pop(context.Background())
+		if !ok {
+			t.Fatal("quotes event missing")
+		}
+		quotes, ok := event.(QuotesEvent)
+		if !ok || quotes.Seq != wantSeq || quotes.Board != "TQBR" || quotes.SecCode != "SBER" {
+			t.Fatalf("event %d = %+v, want TQBR:SBER seq %d", i, event, wantSeq)
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tcClient "github.com/kmlebedev/txmlconnector/client"
@@ -192,11 +193,13 @@ type grpcHistoryWaiter struct {
 }
 
 type grpcSession struct {
-	tc      *tcClient.TCClient
-	catalog *securitiesCatalog
-	events  *eventQueue
-	ready   chan error
-	done    chan struct{}
+	tc        *tcClient.TCClient
+	sessionID string
+	seq       atomic.Uint64
+	catalog   *securitiesCatalog
+	events    *eventQueue
+	ready     chan error
+	done      chan struct{}
 
 	closeOnce sync.Once
 	mu        sync.Mutex
@@ -213,6 +216,7 @@ type grpcSession struct {
 func newGRPCSession(client *tcClient.TCClient) *grpcSession {
 	return &grpcSession{
 		tc:             client,
+		sessionID:      mustSessionID(),
 		catalog:        newSecuritiesCatalog(),
 		events:         newEventQueue(),
 		ready:          make(chan error, 1),
@@ -337,6 +341,9 @@ func (s *grpcSession) pushTrades(trades commands.AllTrades) {
 }
 
 func (s *grpcSession) pushQuotes(quotes commands.Quotes) {
+	if len(quotes.Items) == 0 {
+		return
+	}
 	levels := make([]QuoteLevel, 0, len(quotes.Items))
 	for _, quote := range quotes.Items {
 		levels = append(levels, QuoteLevel{
@@ -351,13 +358,39 @@ func (s *grpcSession) pushQuotes(quotes commands.Quotes) {
 		return
 	}
 	first := quotes.Items[0]
+	symbol, ok := s.quotesSymbol(first)
+	if !ok {
+		log.Debugf("TRANSAQ quotes for unknown symbol secid=%d board=%q sec_code=%q dropped",
+			first.SecId, first.Board, first.SecCode)
+		return
+	}
+	sessionID, seq, observedAt, recvTS := quoteMeta(s.sessionID, s.seq.Add(1), time.Now().UTC())
 	s.events.Push(QuotesEvent{
-		SecID:   first.SecId,
-		Board:   first.Board,
-		SecCode: first.SecCode,
-		Time:    quotes.Time,
-		Levels:  levels,
+		SessionID:  sessionID,
+		Seq:        seq,
+		ObservedAt: observedAt,
+		RecvTS:     recvTS,
+		SecID:      first.SecId,
+		Board:      symbol.Board,
+		SecCode:    symbol.SecCode,
+		Time:       quotes.Time,
+		Levels:     levels,
 	})
+}
+
+// quotesSymbol prefers the stable catalog identity over callback fields and
+// refuses an empty (board, sec_code) key for an unknown symbol.
+func (s *grpcSession) quotesSymbol(first commands.Quote) (Symbol, bool) {
+	s.mu.Lock()
+	sec, ok := s.secsByID[first.SecId]
+	s.mu.Unlock()
+	if ok && sec.Board != "" && sec.SecCode != "" {
+		return sec.Symbol(), true
+	}
+	if first.Board != "" && first.SecCode != "" {
+		return Symbol{Board: first.Board, SecCode: first.SecCode}, true
+	}
+	return Symbol{}, false
 }
 
 func (s *grpcSession) pushQuotations() {
@@ -515,9 +548,14 @@ func (s *grpcSession) Catalog() Catalog {
 func (s *grpcSession) Subscribe(ctx context.Context, sub Subscription) error {
 	allTrades := make([]int, 0, len(sub.AllTrades))
 	quotations := make([]commands.SubSecurity, 0, len(sub.Quotations))
+	quotes := make([]commands.SubSecurity, 0, len(sub.Quotes))
 	s.mu.Lock()
-	for _, symbol := range sub.AllTrades {
+	lookup := func(symbol Symbol) (int, bool) {
 		secID, ok := s.secIDs[symbol]
+		return secID, ok
+	}
+	for _, symbol := range sub.AllTrades {
+		secID, ok := lookup(symbol)
 		if !ok {
 			s.mu.Unlock()
 			return fmt.Errorf("unknown security %s", symbol)
@@ -525,26 +563,35 @@ func (s *grpcSession) Subscribe(ctx context.Context, sub Subscription) error {
 		allTrades = append(allTrades, secID)
 	}
 	for _, symbol := range sub.Quotations {
-		secID, ok := s.secIDs[symbol]
+		secID, ok := lookup(symbol)
 		if !ok {
 			s.mu.Unlock()
 			return fmt.Errorf("unknown security %s", symbol)
 		}
 		quotations = append(quotations, commands.SubSecurity{SecId: secID})
 	}
+	for _, symbol := range sub.Quotes {
+		secID, ok := lookup(symbol)
+		if !ok {
+			s.mu.Unlock()
+			return fmt.Errorf("unknown security %s", symbol)
+		}
+		quotes = append(quotes, commands.SubSecurity{SecId: secID})
+	}
 	s.mu.Unlock()
-	if len(allTrades) == 0 && len(quotations) == 0 {
+	if len(allTrades) == 0 && len(quotations) == 0 && len(quotes) == 0 {
 		return nil
 	}
 	_, err := s.sendCommand(ctx, commands.Command{
 		Id:         "subscribe",
 		AllTrades:  commands.SubAllTrades{Items: allTrades},
 		Quotations: quotations,
+		Quotes:     quotes,
 	})
 	if err != nil {
 		return fmt.Errorf("subscribe: %w", err)
 	}
-	log.Infof("Subscribe trades %d, quotations %d", len(allTrades), len(quotations))
+	log.Infof("Subscribe trades %d, quotations %d, quotes %d", len(allTrades), len(quotations), len(quotes))
 	return nil
 }
 
@@ -760,8 +807,18 @@ func (s *grpcSession) addSecurities(items []Security) {
 	defer s.mu.Unlock()
 	s.catalog.add(items)
 	for _, sec := range items {
-		s.secIDs[sec.Symbol()] = sec.SecID
-		s.secsByID[sec.SecID] = sec
+		if sec.Board == "" || sec.SecCode == "" {
+			continue
+		}
+		// First catalog identity wins for a session-local secid: repeated or
+		// late catalog updates must not rewrite (board, sec_code).
+		symbol := sec.Symbol()
+		if _, known := s.secsByID[sec.SecID]; !known {
+			s.secsByID[sec.SecID] = sec
+		}
+		if _, known := s.secIDs[symbol]; !known {
+			s.secIDs[symbol] = sec.SecID
+		}
 	}
 }
 

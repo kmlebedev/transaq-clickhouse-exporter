@@ -206,15 +206,15 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 		}
 	}
 	if hasCatalog && canSubscribe {
-		if err := checkSubscriptions(catalogSize, len(plan.AllTrades), len(plan.Quotations)); err != nil {
+		if err := checkSubscriptionFeeds(catalogSize, len(plan.AllTrades), len(plan.Quotations), len(plan.Quotes)); err != nil {
 			return err
 		}
-		if len(plan.AllTrades) > 0 || len(plan.Quotations) > 0 {
+		if len(plan.AllTrades) > 0 || len(plan.Quotations) > 0 || len(plan.Quotes) > 0 {
 			if err := subscriber.Subscribe(ctx, plan.Subscription()); err != nil {
 				return fmt.Errorf("subscribe: %w", err)
 			}
 			subscribed = true
-			log.Infof("Subscribe trades %d, quotations %d", len(plan.AllTrades), len(plan.Quotations))
+			log.Infof("Subscribe trades %d, quotations %d, quotes %d", len(plan.AllTrades), len(plan.Quotations), len(plan.Quotes))
 		}
 	} else if hasCatalog {
 		log.Debugf("provider %T does not support subscriptions; feeds are configured by the source", session)
@@ -440,7 +440,11 @@ func appendUniqueSecurity(items []Security, sec Security) []Security {
 // подписка пуста, сервер отвечает «Неверный формат команды», а сессия живёт
 // без сделок до ручного рестарта. Ошибка пересоздаёт сессию.
 func checkSubscriptions(catalog, trades, quotes int) error {
-	if trades == 0 && quotes == 0 {
+	return checkSubscriptionFeeds(catalog, trades, quotes, 0)
+}
+
+func checkSubscriptionFeeds(catalog, trades, quotations, quotes int) error {
+	if trades == 0 && quotations == 0 && quotes == 0 {
 		return fmt.Errorf("TRANSAQ catalog is not ready: none of %d securities match the export config", catalog)
 	}
 	return nil

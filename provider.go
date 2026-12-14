@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"os"
 	"sort"
@@ -110,10 +111,12 @@ type CandleKind struct {
 	Name   string
 }
 
-// Subscription is the feed selection of one session.
+// Subscription is the feed selection of one session. Quotes is the R_QUOTES
+// order-book feed (native subscribe mask 0x02), distinct from Quotations.
 type Subscription struct {
 	AllTrades  []Symbol
 	Quotations []Symbol
+	Quotes     []Symbol
 }
 
 // HistoryRequest is one gethistorydata query.
@@ -202,11 +205,22 @@ type TradeEvent struct {
 func (TradeEvent) isEvent() {}
 
 type QuotesEvent struct {
-	SecID   int
-	Board   string
-	SecCode string
-	Time    time.Time
-	Levels  []QuoteLevel
+	// SessionID is the UUID generated once per connection. Seq is the
+	// session-wide callback sequence number assigned once by the provider.
+	// ObservedAt is the exporter's first observation time (UTC, millisecond
+	// precision); RecvTS is the receive time (UTC, microsecond precision).
+	// Neither is exchange time.
+	SessionID  string
+	Seq        uint64
+	ObservedAt time.Time
+	RecvTS     time.Time
+	SecID      int
+	Board      string
+	SecCode    string
+	// Time is the legacy transaq_quotes timestamp; order-book consumers use
+	// ObservedAt/RecvTS instead.
+	Time   time.Time
+	Levels []QuoteLevel
 }
 
 func (QuotesEvent) isEvent() {}
@@ -354,8 +368,39 @@ func (i catalogIndex) symbolByID(secID int) (Symbol, bool) {
 	if !ok {
 		return Symbol{}, false
 	}
-	return sec.Symbol(), true
+	symbol := sec.Symbol()
+	if symbol.Board == "" || symbol.SecCode == "" {
+		return Symbol{}, false
+	}
+	return symbol, true
 }
 
 // Symbol is the stable key of the security on its default board.
 func (s Security) Symbol() Symbol { return Symbol{Board: s.Board, SecCode: s.SecCode} }
+
+// newSessionID returns a random UUID v4 for one provider connection.
+func newSessionID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("generate session id: %w", err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+func mustSessionID() string {
+	id, err := newSessionID()
+	if err != nil {
+		panic(err)
+	}
+	return id
+}
+
+// quoteMeta truncates one observed instant to the order-book column precision:
+// observed_at UTC ms and recv_ts UTC us.
+func quoteMeta(sessionID string, seq uint64, at time.Time) (string, uint64, time.Time, time.Time) {
+	recv := at.UTC().Truncate(time.Microsecond)
+	observed := recv.Truncate(time.Millisecond)
+	return sessionID, seq, observed, recv
+}
