@@ -284,3 +284,22 @@ func TestGetJSONRetriesTransientStatus(t *testing.T) {
 		t.Fatalf("payload=%+v attempts=%d, want ok and 3 attempts", payload, attempts)
 	}
 }
+
+func TestUpdateChangedMarker(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "changed")
+	if err := updateChangedMarker(path, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("marker was not created: %v", err)
+	}
+	if err := updateChangedMarker(path, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("marker was not removed: %v", err)
+	}
+	if err := updateChangedMarker(path, false); err != nil {
+		t.Fatalf("removing missing marker must be a no-op: %v", err)
+	}
+}

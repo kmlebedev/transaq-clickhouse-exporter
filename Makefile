@@ -130,6 +130,7 @@ deploy-staging-universe-unit:
 	tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
 	sed -e 's|__TCE_UNIVERSE_BIN__|$(STAGING_UNIVERSE_BIN)|g' \
 	    -e 's|__TCE_UNIVERSE_FILE__|$(STAGING_UNIVERSE_FILE)|g' \
+	    -e 's|__TCE_EXPORTER_SERVICE__|$(STAGING_SERVICE)|g' \
 	    "$(STAGING_UNIVERSE_SERVICE_TMPL)" > "$$tmp"; \
 	if grep -q '__TCE_[A-Z_]*__' "$$tmp"; then echo "FAIL: в unit остались плейсхолдеры"; exit 1; fi; \
 	$(STAGING_SCP) "$$tmp" "$(STAGING_HOST):/etc/systemd/system/$(STAGING_UNIVERSE_SERVICE).new"; \

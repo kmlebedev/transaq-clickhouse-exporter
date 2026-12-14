@@ -7,11 +7,11 @@ Wants=network-online.target
 Type=oneshot
 User=root
 Environment=TZ=Europe/Moscow
-TimeoutStartSec=420
-ExecStart=__TCE_UNIVERSE_BIN__ -write -out __TCE_UNIVERSE_FILE__
-# После успешной перезаписи файла перезапускаем экспортёр в конце сессии:
-# он перечитает EXPORT_UNIVERSE_FILE и применит новый список подписки.
-ExecStartPost=/usr/bin/systemctl try-restart transaq-clickhouse-exporter.service
+TimeoutStartSec=600
+ExecStart=__TCE_UNIVERSE_BIN__ -write -out __TCE_UNIVERSE_FILE__ -changed-marker /run/transaq-universe-changed
+# Перезапускаем экспортёр только если набор кодов реально изменился; он
+# перечитает EXPORT_UNIVERSE_FILE и применит новый список подписки.
+ExecStartPost=/bin/sh -c 'if [ -e /run/transaq-universe-changed ]; then rm -f /run/transaq-universe-changed; /usr/bin/systemctl try-restart __TCE_EXPORTER_SERVICE__; fi'
 Nice=10
 
 [Install]

@@ -737,6 +737,16 @@ func writeUniverse(path string, codes []string) error {
 	return nil
 }
 
+func updateChangedMarker(path string, changed bool) error {
+	if !changed {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	return os.WriteFile(path, []byte("changed\n"), 0o644)
+}
+
 // diffUniverse reports added and removed codes between the checked-in and fresh lists.
 func diffUniverse(current, fresh []string) (added, removed []string) {
 	currentSet := make(map[string]struct{}, len(current))
@@ -774,6 +784,7 @@ func main() {
 	out := flag.String("out", "deploy/staging/universe-imoex-ofz.txt", "checked-in universe file")
 	write := flag.Bool("write", false, "rewrite the universe file from MOEX ISS")
 	check := flag.Bool("check", false, "exit non-zero when the checked-in file is stale")
+	changedMarker := flag.String("changed-marker", "", "write this marker only when the universe set changed")
 	flag.Parse()
 
 	client, err := newHTTPClient()
@@ -878,6 +889,13 @@ func main() {
 		if err = writeUniverse(*out, fresh); err != nil {
 			fmt.Fprintf(os.Stderr, "write %s: %v\n", *out, err)
 			os.Exit(1)
+		}
+		if *changedMarker != "" {
+			changed := len(previous) == 0 || len(added) > 0 || len(removed) > 0
+			if err = updateChangedMarker(*changedMarker, changed); err != nil {
+				fmt.Fprintf(os.Stderr, "update changed marker %s: %v\n", *changedMarker, err)
+				os.Exit(1)
+			}
 		}
 		fmt.Printf("wrote %s\n", *out)
 		return
