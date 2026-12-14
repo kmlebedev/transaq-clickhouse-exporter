@@ -45,16 +45,23 @@ func (c reconnectConfig) normalized() reconnectConfig {
 	return c
 }
 
-// runExporter supervises the selected provider: it opens a session, runs the
+// runExporter supervises the selected provider with a fixed configuration.
+func runExporter(ctx context.Context, provider Provider, cfg exportConfig, reconnect reconnectConfig) error {
+	return runExporterWithConfigLoader(ctx, provider, func() exportConfig { return cfg }, reconnect)
+}
+
+// runExporterWithConfigLoader supervises the selected provider: it reloads the
+// export configuration before every session, opens the session, runs the
 // export session on it and reopens the provider with an exponential backoff
 // after a failure. The retry delay resets after a stable session.
-func runExporter(ctx context.Context, provider Provider, cfg exportConfig, reconnect reconnectConfig) error {
+func runExporterWithConfigLoader(ctx context.Context, provider Provider, load func() exportConfig, reconnect reconnectConfig) error {
 	reconnect = reconnect.normalized()
 	delay := reconnect.RetryMin
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
+		cfg := load()
 		session, err := provider.Open(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -188,7 +195,7 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 		}
 	}
 
-	stopCatalogLog := startCatalogLogger(ctx, catalogSource, hasCatalog, subscribedIDs)
+	stopCatalogLog := startCatalogLogger(ctx, catalogSource, hasCatalog, subscribedIDs, cfg)
 	defer stopCatalogLog()
 	runErr := session.Run(ctx, dispatcher.Handle)
 	cancelHistory()
@@ -249,12 +256,12 @@ func runHistoryRequests(ctx context.Context, source HistorySource, plan exportPl
 // startCatalogLogger logs the catalog summary at session start and then once
 // per interval while the session is running. The returned function stops the
 // goroutine and waits for it, so a test may safely restore catalogLogEvery.
-func startCatalogLogger(ctx context.Context, source CatalogSource, hasCatalog bool, subscribed *secIDSet) func() {
+func startCatalogLogger(ctx context.Context, source CatalogSource, hasCatalog bool, subscribed *secIDSet, cfg exportConfig) func() {
 	if !hasCatalog || source == nil {
 		return func() {}
 	}
 	logger := &catalogLogger{}
-	logger.log(source.Catalog().Securities, subscribed.snapshot(), time.Now())
+	logger.log(source.Catalog().Securities, subscribed.snapshot(), cfg, time.Now())
 
 	interval := catalogLogEvery
 	stop := make(chan struct{})
@@ -271,7 +278,7 @@ func startCatalogLogger(ctx context.Context, source CatalogSource, hasCatalog bo
 			case <-stop:
 				return
 			case now := <-ticker.C:
-				logger.log(source.Catalog().Securities, subscribed.snapshot(), now)
+				logger.log(source.Catalog().Securities, subscribed.snapshot(), cfg, now)
 			}
 		}
 	}()

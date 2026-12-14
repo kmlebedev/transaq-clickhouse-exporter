@@ -58,6 +58,7 @@
 - `EXPORT_SEC_CODES=ALL` — подписка на котировки/свечи по всем инструментам выбранных режимов; иначе — список кодов или `ALL`.
 - `EXPORT_SEC_INFO_NAMES=ALL` — `get_securities_info` по всем облигациям выбранных режимов; иначе — список суффиксов короткого имени (например, `МТС`).
 - `EXPORT_ALL_TRADES=ALL` — подписка на сделки по всем инструментам выбранных режимов; иначе — `positions` и/или список кодов.
+- `EXPORT_UNIVERSE_FILE` — путь к файлу со списком кодов (по одному на строку, пустые строки и `#` игнорируются); если задан, коды файла заменяют литеральные коды `EXPORT_ALL_TRADES` (флаги `positions` и `ALL` сохраняют приоритет; `ALL` перекрывает файл с предупреждением в логе). Файл перечитывается перед каждым открытием сессии, поэтому обновлённая вселенная применяется после реконнекта.
 - `EXPORT_PERIOD_SECONDS` — виды свечей (`period` из `candlekinds`), которые запрашивать.
 - `EXPORT_CANDLE_COUNT` — сколько свечей истории запрашивать; `0` — не запрашивать, `<0` — вся история.
 
@@ -93,9 +94,11 @@
 ## Сборка и деплой
 
 ```bash
-make build        # linux/amd64, CGO_ENABLED=0, GOWORK=off (модуль из go.mod)
+make build        # linux/amd64, CGO_ENABLED=0, GOWORK=off: экспортёр + transaq-universe
 make test         # go test -race ./...
 make vet
+make universe-refresh # пересобрать deploy/staging/universe-imoex-ofz.txt из MOEX ISS
+make universe-check   # проверить актуальность локального снимка вселенной
 ```
 
 `GOWORK=off` обязателен: локальный `go.work` подключает соседнее дерево `../txmlconnector`, а на

@@ -17,7 +17,7 @@ const catalogLogHeartbeat = time.Hour
 // каталога. Переменная, чтобы тесты не ждали минуту.
 var catalogLogEvery = time.Minute
 
-// exportUniverse — доски и коды подписки из EXPORT_SEC_BOARDS/EXPORT_ALL_TRADES.
+// exportUniverse — доски и коды эффективной подписки (env + EXPORT_UNIVERSE_FILE).
 type exportUniverse struct {
 	boards    []string
 	codes     map[string]struct{}
@@ -90,6 +90,17 @@ func (s catalogSummary) String() string {
 	return fmt.Sprintf("catalog %d: %s", s.total, strings.Join(parts, ", "))
 }
 
+// exportUniverseFromConfig builds the catalog-log universe from the effective
+// session configuration, including an EXPORT_UNIVERSE_FILE-loaded code list.
+func exportUniverseFromConfig(cfg exportConfig) exportUniverse {
+	return exportUniverse{
+		boards:    cfg.Boards,
+		codes:     cfg.AllTradesCodes,
+		all:       cfg.AllTradesAll,
+		positions: cfg.Positions,
+	}
+}
+
 // catalogLogger пишет сводку каталога, когда она изменилась, и раз в час.
 // Нужен для проверки гипотезы H1 ofz-market/1.8: догружает ли брокер секцию
 // каталога после того, как подписка уже отправлена.
@@ -98,8 +109,8 @@ type catalogLogger struct {
 	lastAt time.Time
 }
 
-func (l *catalogLogger) log(items []Security, subscribed map[int]struct{}, now time.Time) {
-	summary := summarizeCatalog(items, exportUniverseFromEnv(), subscribed).String()
+func (l *catalogLogger) log(items []Security, subscribed map[int]struct{}, cfg exportConfig, now time.Time) {
+	summary := summarizeCatalog(items, exportUniverseFromConfig(cfg), subscribed).String()
 	if summary == l.last && now.Sub(l.lastAt) < catalogLogHeartbeat {
 		return
 	}

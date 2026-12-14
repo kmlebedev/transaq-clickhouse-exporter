@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Transaq trade subscription universe after MOEX evening session
+
+[Timer]
+OnCalendar=Mon..Fri 23:55:00 Europe/Moscow
+Persistent=true
+Unit=__TCE_UNIVERSE_SERVICE__
+
+[Install]
+WantedBy=timers.target

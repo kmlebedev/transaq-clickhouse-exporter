@@ -96,7 +96,8 @@ func main() {
 	}
 	log.Infof("TRANSAQ backend: %s", provider.Name())
 
-	if err := runExporter(runCtx, provider, exportConfigFromEnv(), defaultReconnectConfig()); err != nil {
+	loader := newConfigLoader(loadExportConfig)
+	if err := runExporterWithConfigLoader(runCtx, provider, loader.Load, defaultReconnectConfig()); err != nil {
 		log.Fatal(err)
 	}
 }

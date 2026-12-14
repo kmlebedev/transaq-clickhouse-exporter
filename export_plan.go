@@ -1,10 +1,13 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"slices"
 	"strconv"
 	"strings"
+
+	log "github.com/sirupsen/logrus"
 )
 
 // exportConfig is the parsed EXPORT_* filter set. It is transport-neutral: the
@@ -19,6 +22,7 @@ type exportConfig struct {
 	SecInfoNames   []string
 	PeriodSeconds  []string
 	CandleCount    int
+	UniverseFile   string
 }
 
 // exportConfigFromEnv reads the filters exactly as the pre-provider code did.
@@ -45,6 +49,97 @@ func exportConfigFromEnv() exportConfig {
 		cfg.CandleCount = count
 	}
 	return cfg
+}
+
+// loadExportConfig reads the environment filters and, when EXPORT_UNIVERSE_FILE
+// is set, replaces the literal trade-code list with the codes from that file.
+// The file is re-read on every call, so a reconnect picks up an autonomous
+// universe refresh without restarting the service.
+func loadExportConfig() (exportConfig, error) {
+	cfg := exportConfigFromEnv()
+	path := strings.TrimSpace(os.Getenv("EXPORT_UNIVERSE_FILE"))
+	if path == "" {
+		return cfg, nil
+	}
+	if cfg.AllTradesAll {
+		log.Warnf("EXPORT_ALL_TRADES=ALL takes precedence over EXPORT_UNIVERSE_FILE=%s", path)
+	}
+	codes, err := readTradeUniverseFile(path)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.AllTradesCodes = codes
+	cfg.UniverseFile = path
+	return cfg, nil
+}
+
+func readTradeUniverseFile(path string) (map[string]struct{}, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read universe file %s: %w", path, err)
+	}
+	codes := make(map[string]struct{})
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		for _, part := range strings.Split(line, ",") {
+			code := strings.TrimSpace(part)
+			if code != "" && !strings.HasPrefix(code, "#") {
+				codes[code] = struct{}{}
+			}
+		}
+	}
+	if len(codes) == 0 {
+		return nil, fmt.Errorf("universe file %s has no codes", path)
+	}
+	return codes, nil
+}
+
+// configLoader caches the last successfully loaded export configuration. If a
+// reload fails (for example, the universe file is temporarily missing or
+// corrupt), the previous configuration is kept so a reconnect never loses the
+// subscription.
+type configLoader struct {
+	load func() (exportConfig, error)
+	last exportConfig
+	have bool
+}
+
+func newConfigLoader(load func() (exportConfig, error)) *configLoader {
+	return &configLoader{load: load}
+}
+
+func (l *configLoader) Load() exportConfig {
+	cfg, err := l.load()
+	if err != nil {
+		if l.have {
+			log.Warnf("reload export config: %v; keeping previous %d trade codes", err, len(l.last.AllTradesCodes))
+			return l.last
+		}
+		log.Warnf("load export config: %v; using environment settings", err)
+		return cfg
+	}
+	if cfg.UniverseFile != "" && (!l.have || l.last.UniverseFile != cfg.UniverseFile ||
+		!sameCodeSet(l.last.AllTradesCodes, cfg.AllTradesCodes)) {
+		log.Infof("TRANSAQ universe: %d trade codes from %s", len(cfg.AllTradesCodes), cfg.UniverseFile)
+	}
+	l.last = cfg
+	l.have = true
+	return cfg
+}
+
+func sameCodeSet(left, right map[string]struct{}) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for code := range left {
+		if _, ok := right[code]; !ok {
+			return false
+		}
+	}
+	return true
 }
 
 // historyRequest is one gethistorydata query selected by the plan.

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -144,6 +146,7 @@ func TestBuildExportPlanMatchingRules(t *testing.T) {
 func TestExportConfigFromEnv(t *testing.T) {
 	t.Setenv("EXPORT_SEC_BOARDS", "TQBR,FUT")
 	t.Setenv("EXPORT_ALL_TRADES", "SBER,positions,MXZ6")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
 	t.Setenv("EXPORT_SEC_CODES", "ALL")
 	t.Setenv("EXPORT_SEC_INFO_NAMES", "ALL")
 	t.Setenv("EXPORT_PERIOD_SECONDS", "60,300")
@@ -175,5 +178,78 @@ func TestExportConfigCandleCountBounds(t *testing.T) {
 	t.Setenv("EXPORT_CANDLE_COUNT", "-1")
 	if got := exportConfigFromEnv().CandleCount; got != -1 {
 		t.Fatalf("count = %d, want -1", got)
+	}
+}
+
+func TestLoadExportConfigUniverseFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "universe.txt")
+	if err := os.WriteFile(path, []byte("# comment\nSBER\nGAZP\n# end\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_SEC_BOARDS", "TQBR,TQCB,TQOB,TQOY,FUT")
+	t.Setenv("EXPORT_ALL_TRADES", "OLD,positions,MXZ6")
+	t.Setenv("EXPORT_UNIVERSE_FILE", path)
+
+	cfg, err := loadExportConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.AllTradesCodes) != 2 {
+		t.Fatalf("codes = %v, want only file codes", cfg.AllTradesCodes)
+	}
+	for _, code := range []string{"SBER", "GAZP"} {
+		if _, ok := cfg.AllTradesCodes[code]; !ok {
+			t.Fatalf("missing %s in %v", code, cfg.AllTradesCodes)
+		}
+	}
+	if _, ok := cfg.AllTradesCodes["OLD"]; ok {
+		t.Fatal("file codes must replace literal EXPORT_ALL_TRADES codes")
+	}
+	if _, ok := cfg.AllTradesCodes["MXZ6"]; ok {
+		t.Fatal("file codes must replace literal EXPORT_ALL_TRADES codes")
+	}
+	if !cfg.Positions || cfg.UniverseFile != path {
+		t.Fatalf("config = %+v", cfg)
+	}
+}
+
+func TestLoadExportConfigUniverseFileErrors(t *testing.T) {
+	t.Setenv("EXPORT_SEC_BOARDS", "TQBR")
+	t.Setenv("EXPORT_ALL_TRADES", "SBER")
+	path := filepath.Join(t.TempDir(), "universe.txt")
+	if err := os.WriteFile(path, []byte("# only comment\n\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_UNIVERSE_FILE", path)
+	if _, err := loadExportConfig(); err == nil {
+		t.Fatal("want error for empty universe file")
+	}
+
+	t.Setenv("EXPORT_UNIVERSE_FILE", filepath.Join(t.TempDir(), "missing.txt"))
+	if _, err := loadExportConfig(); err == nil {
+		t.Fatal("want error for missing universe file")
+	}
+}
+
+func TestConfigLoaderKeepsLastGoodConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "universe.txt")
+	if err := os.WriteFile(path, []byte("SBER\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_SEC_BOARDS", "TQBR")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", path)
+	loader := newConfigLoader(loadExportConfig)
+
+	first := loader.Load()
+	if _, ok := first.AllTradesCodes["SBER"]; !ok {
+		t.Fatalf("first config = %+v", first.AllTradesCodes)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	second := loader.Load()
+	if _, ok := second.AllTradesCodes["SBER"]; !ok {
+		t.Fatalf("reload failure lost previous config: %+v", second.AllTradesCodes)
 	}
 }
