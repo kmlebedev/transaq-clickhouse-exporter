@@ -79,6 +79,7 @@ func (s *mutableCatalogSource) set(items []Security) {
 func TestCatalogLoggerLogsGrowth(t *testing.T) {
 	t.Setenv("EXPORT_SEC_BOARDS", "TQBR,FUT")
 	t.Setenv("EXPORT_ALL_TRADES", "SBER,MXZ6")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
 	previousInterval := catalogLogEvery
 	catalogLogEvery = 5 * time.Millisecond
 	t.Cleanup(func() { catalogLogEvery = previousInterval })
@@ -91,7 +92,7 @@ func TestCatalogLoggerLogsGrowth(t *testing.T) {
 	plan := exportPlan{AllTrades: []Security{{SecID: 4, SecCode: "MXZ6", Board: "FUT"}}}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	stop := startCatalogLogger(ctx, source, true, newSecIDSet(plan.subscribedSecIDs()))
+	stop := startCatalogLogger(ctx, source, true, newSecIDSet(plan.subscribedSecIDs()), exportConfigFromEnv())
 	defer stop()
 
 	waitForLog(t, hook, "catalog 1: TQBR 0/0/0, FUT 1/1/1")

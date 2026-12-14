@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -121,6 +123,19 @@ type catalogSession struct {
 	mu           sync.Mutex
 }
 
+type reloadCatalogSession struct {
+	catalogSession
+	run func(context.Context) error
+}
+
+func (s *reloadCatalogSession) Run(ctx context.Context, _ func(Event) error) error {
+	if s.run != nil {
+		return s.run(ctx)
+	}
+	<-ctx.Done()
+	return nil
+}
+
 func (s *catalogSession) Catalog() Catalog { return s.catalog }
 
 func (s *catalogSession) Subscribe(_ context.Context, sub Subscription) error {
@@ -145,6 +160,66 @@ func oneSecurityCatalog() Catalog {
 	return Catalog{Securities: []Security{{
 		SecID: 1, Active: true, SecCode: "SBER", ShortName: "Сбербанк", Board: "TQBR", SecType: "SHARE",
 	}}}
+}
+
+func TestRunExporterReloadsUniverseOnReconnect(t *testing.T) {
+	previousConnect := connect
+	connect = &recordingConn{}
+	defer func() { connect = previousConnect }()
+
+	path := filepath.Join(t.TempDir(), "universe.txt")
+	if err := os.WriteFile(path, []byte("SBER\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_SEC_BOARDS", "TQBR")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", path)
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+
+	catalog := Catalog{Securities: []Security{
+		{SecID: 1, Active: true, SecCode: "SBER", Board: "TQBR", SecType: "SHARE"},
+		{SecID: 2, Active: true, SecCode: "GAZP", Board: "TQBR", SecType: "SHARE"},
+	}}
+	firstSub := make(chan Subscription, 1)
+	secondSub := make(chan Subscription, 1)
+	provider := &fakeProvider{factory: func(attempt int) (Session, error) {
+		if attempt == 1 {
+			return &reloadCatalogSession{
+				catalogSession: catalogSession{catalog: catalog, subscribed: firstSub},
+				run: func(context.Context) error {
+					if err := os.WriteFile(path, []byte("GAZP\n"), 0o644); err != nil {
+						return err
+					}
+					return errors.New("session failed")
+				},
+			}, nil
+		}
+		return &reloadCatalogSession{
+			catalogSession: catalogSession{catalog: catalog, subscribed: secondSub},
+			run:            func(context.Context) error { return nil },
+		}, nil
+	}}
+	loader := newConfigLoader(loadExportConfig)
+	err := runExporterWithConfigLoader(context.Background(), provider, loader.Load, reconnectConfig{
+		RetryMin:           time.Millisecond,
+		RetryMax:           2 * time.Millisecond,
+		SessionStableAfter: time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if provider.opens != 2 {
+		t.Fatalf("opens = %d, want 2", provider.opens)
+	}
+	first := <-firstSub
+	if len(first.AllTrades) != 1 || first.AllTrades[0].SecCode != "SBER" {
+		t.Fatalf("first subscription = %+v, want SBER", first)
+	}
+	second := <-secondSub
+	if len(second.AllTrades) != 1 || second.AllTrades[0].SecCode != "GAZP" {
+		t.Fatalf("second subscription = %+v, want GAZP", second)
+	}
 }
 
 func TestRunExporterSessionSubscribesPlan(t *testing.T) {
