@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -77,7 +79,7 @@ func TestSelectLiquidShares(t *testing.T) {
 		{SecID: "OLD", Status: "I", SecType: "1", Turnover: 900},  // неактивна
 		{SecID: "ZERO", Status: "A", SecType: "1", Turnover: 0},   // нет оборота
 	}
-	got := selectLiquidShares(rows, 2)
+	got := selectLiquidShares(rows, 2, nil)
 	want := []string{"GAZP", "SBER"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("selectLiquidShares = %v, want %v", got, want)
@@ -94,7 +96,7 @@ func TestSelectMoneyMarketFunds(t *testing.T) {
 		{SecID: "BOND", Status: "A", SecType: "J", ShortName: "BOND ETF", SecName: "БПИФ Облигации", Turnover: 700},
 		{SecID: "CASH", Status: "A", SecType: "J", ShortName: "CASH ETF", SecName: "ААА БПИФ Ежедневный процент", Turnover: 100},
 	}
-	got := selectMoneyMarketFunds(rows, 3)
+	got := selectMoneyMarketFunds(rows, 3, nil)
 	want := []string{"AKMM", "SBMM", "LQDT"}
 	if !slices.Equal(got, want) {
 		t.Fatalf("selectMoneyMarketFunds = %v, want %v", got, want)
@@ -111,7 +113,7 @@ func TestBondSelection(t *testing.T) {
 	if got, want := activeBondCodes(rows), []string{"SU1", "SU2", "SU4"}; !slices.Equal(got, want) {
 		t.Fatalf("activeBondCodes = %v, want %v", got, want)
 	}
-	if got, want := selectLiquidBonds(rows, 2), []string{"SU4", "SU2"}; !slices.Equal(got, want) {
+	if got, want := selectLiquidBonds(rows, 2, nil), []string{"SU4", "SU2"}; !slices.Equal(got, want) {
 		t.Fatalf("selectLiquidBonds = %v, want %v", got, want)
 	}
 }
@@ -128,7 +130,7 @@ func TestSelectOtherFutures(t *testing.T) {
 		{SecID: "NGZ6", AssetCode: "NG", LastTradeDate: "2026-12-01", Turnover: 900},   // истёк
 	}
 	today := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
-	got, err := selectOtherFutures(rows, []string{"MIX", "RTS", "MXI", "IMOEX"}, today, 2, 2)
+	got, err := selectOtherFutures(rows, []string{"MIX", "RTS", "MXI", "IMOEX"}, today, 2, 2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -225,5 +227,60 @@ func TestMoexRootCAsIncludeEmbeddedCerts(t *testing.T) {
 	}
 	if roots == nil {
 		t.Fatal("root pool is nil")
+	}
+}
+
+func TestSelectionHysteresisKeepsOldBoundaryCode(t *testing.T) {
+	rows := []issRow{
+		{SecID: "A", Status: "A", SecType: "1", Turnover: 100},
+		{SecID: "B", Status: "A", SecType: "1", Turnover: 90},
+		{SecID: "C", Status: "A", SecType: "1", Turnover: 80},
+		{SecID: "D", Status: "A", SecType: "1", Turnover: 70},
+	}
+	got := selectLiquidShares(rows, 2, map[string]struct{}{"C": {}, "D": {}})
+	want := []string{"A", "B", "C"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("selectLiquidShares with hysteresis = %v, want %v", got, want)
+	}
+}
+
+func TestSelectOtherFuturesHysteresisKeepsOldAsset(t *testing.T) {
+	rows := []issRow{
+		{SecID: "SiZ6", AssetCode: "Si", LastTradeDate: "2026-12-17", Turnover: 300},
+		{SecID: "CRZ6", AssetCode: "CNY", LastTradeDate: "2026-12-17", Turnover: 200},
+		{SecID: "GDZ6", AssetCode: "GOLD", LastTradeDate: "2026-12-18", Turnover: 100},
+		{SecID: "NGZ6", AssetCode: "NG", LastTradeDate: "2026-12-29", Turnover: 50},
+	}
+	today := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	got, err := selectOtherFutures(rows, nil, today, 2, 2, map[string]struct{}{"GDZ6": {}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"CRZ6", "GDZ6", "SiZ6"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("selectOtherFutures with hysteresis = %v, want %v", got, want)
+	}
+}
+
+func TestGetJSONRetriesTransientStatus(t *testing.T) {
+	attempts := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attempts++
+		if attempts < 3 {
+			http.Error(w, "busy", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer server.Close()
+	client := &httpClient{client: server.Client(), retryDelay: time.Millisecond}
+	var payload struct {
+		OK bool `json:"ok"`
+	}
+	if err := client.getJSON(server.URL, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.OK || attempts != 3 {
+		t.Fatalf("payload=%+v attempts=%d, want ok and 3 attempts", payload, attempts)
 	}
 }

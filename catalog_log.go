@@ -17,7 +17,7 @@ const catalogLogHeartbeat = time.Hour
 // каталога. Переменная, чтобы тесты не ждали минуту.
 var catalogLogEvery = time.Minute
 
-// exportUniverse — доски и коды подписки из EXPORT_SEC_BOARDS/EXPORT_ALL_TRADES.
+// exportUniverse — доски и коды эффективной подписки (env + EXPORT_UNIVERSE_FILE).
 type exportUniverse struct {
 	boards    []string
 	codes     map[string]struct{}

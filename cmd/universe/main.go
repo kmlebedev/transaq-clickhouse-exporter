@@ -89,7 +89,8 @@ type issRow struct {
 }
 
 type httpClient struct {
-	client *http.Client
+	client     *http.Client
+	retryDelay time.Duration
 }
 
 func moexRootCAs() (*x509.CertPool, error) {
@@ -142,27 +143,50 @@ func newHTTPClient() (*httpClient, error) {
 		return nil, err
 	}
 	transport := &http.Transport{TLSClientConfig: &tls.Config{RootCAs: roots}}
-	return &httpClient{client: &http.Client{Timeout: 30 * time.Second, Transport: transport}}, nil
+	return &httpClient{client: &http.Client{Timeout: 20 * time.Second, Transport: transport}, retryDelay: 2 * time.Second}, nil
 }
 
+const httpAttempts = 3
+
 func (c *httpClient) getJSON(url string, target any) error {
+	var lastErr error
+	for attempt := 1; attempt <= httpAttempts; attempt++ {
+		retry, err := c.getJSONOnce(url, target)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
+		if !retry || attempt == httpAttempts {
+			break
+		}
+		delay := c.retryDelay
+		if delay <= 0 {
+			delay = time.Second
+		}
+		time.Sleep(delay * time.Duration(attempt))
+	}
+	return lastErr
+}
+
+func (c *httpClient) getJSONOnce(url string, target any) (bool, error) {
 	request, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	request.Header.Set("User-Agent", "transaq-clickhouse-exporter-universe/1.0")
 	response, err := c.client.Do(request)
 	if err != nil {
-		return err
+		return true, err
 	}
 	defer func() { _ = response.Body.Close() }()
 	if response.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s: HTTP %d", url, response.StatusCode)
+		retry := response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500
+		return retry, fmt.Errorf("%s: HTTP %d", url, response.StatusCode)
 	}
 	if err = json.NewDecoder(response.Body).Decode(target); err != nil {
-		return fmt.Errorf("%s: decode: %w", url, err)
+		return false, fmt.Errorf("%s: decode: %w", url, err)
 	}
-	return nil
+	return false, nil
 }
 
 func (c *httpClient) getBoard(url string) (boardPayload, error) {
@@ -341,9 +365,39 @@ func sortByTurnoverDesc(rows []issRow) {
 	})
 }
 
-// selectLiquidShares returns the top-N shares on TQBR by turnover. SECTION
-// types 1/2 are ordinary and preferred shares; ETF/ПИФ/ГДР rows are excluded.
-func selectLiquidShares(rows []issRow, top int) []string {
+// keepLimit gives the hysteresis window: an instrument already present in the
+// previous universe stays while it is within 1.5× the top-N cutoff, so a small
+// daily turnover fluctuation does not silently drop it from the trade feed.
+func keepLimit(top int) int {
+	if top <= 0 {
+		return 0
+	}
+	return top + top/2
+}
+
+func takeWithHysteresis(candidates []issRow, top int, keep map[string]struct{}) []string {
+	limit := keepLimit(top)
+	if limit == 0 || limit > len(candidates) {
+		limit = len(candidates)
+	}
+	codes := make([]string, 0, limit)
+	for i := 0; i < limit; i++ {
+		row := candidates[i]
+		if i < top {
+			codes = append(codes, row.SecID)
+			continue
+		}
+		if _, ok := keep[row.SecID]; ok {
+			codes = append(codes, row.SecID)
+		}
+	}
+	return codes
+}
+
+// selectLiquidShares returns the top-N shares on TQBR by turnover plus
+// previously selected shares inside the hysteresis window. SECTION types 1/2
+// are ordinary and preferred shares; ETF/ПИФ/ГДР rows are excluded.
+func selectLiquidShares(rows []issRow, top int, keep map[string]struct{}) []string {
 	candidates := make([]issRow, 0, len(rows))
 	for _, row := range rows {
 		if row.Status != "A" || (row.SecType != "1" && row.SecType != "2") || row.Turnover <= 0 {
@@ -352,20 +406,13 @@ func selectLiquidShares(rows []issRow, top int) []string {
 		candidates = append(candidates, row)
 	}
 	sortByTurnoverDesc(candidates)
-	if top > 0 && len(candidates) > top {
-		candidates = candidates[:top]
-	}
-	codes := make([]string, 0, len(candidates))
-	for _, row := range candidates {
-		codes = append(codes, row.SecID)
-	}
-	return codes
+	return takeWithHysteresis(candidates, top, keep)
 }
 
 // selectMoneyMarketFunds returns the top-N ruble money-market funds on TQBR.
 // ISS has no dedicated "money market" flag, so the fund class is defined by
 // the name and currency/gold funds are excluded.
-func selectMoneyMarketFunds(rows []issRow, top int) []string {
+func selectMoneyMarketFunds(rows []issRow, top int, keep map[string]struct{}) []string {
 	candidates := make([]issRow, 0, len(rows))
 	for _, row := range rows {
 		if row.Status != "A" || row.SecType != "J" || row.Turnover <= 0 {
@@ -378,14 +425,7 @@ func selectMoneyMarketFunds(rows []issRow, top int) []string {
 		candidates = append(candidates, row)
 	}
 	sortByTurnoverDesc(candidates)
-	if top > 0 && len(candidates) > top {
-		candidates = candidates[:top]
-	}
-	codes := make([]string, 0, len(candidates))
-	for _, row := range candidates {
-		codes = append(codes, row.SecID)
-	}
-	return codes
+	return takeWithHysteresis(candidates, top, keep)
 }
 
 func isMoneyMarketFundName(name string) bool {
@@ -430,8 +470,9 @@ func activeBondCodes(rows []issRow) []string {
 	return codes
 }
 
-// selectLiquidBonds returns the top-N active bonds by turnover.
-func selectLiquidBonds(rows []issRow, top int) []string {
+// selectLiquidBonds returns the top-N active bonds by turnover plus previous
+// bonds inside the hysteresis window.
+func selectLiquidBonds(rows []issRow, top int, keep map[string]struct{}) []string {
 	candidates := make([]issRow, 0, len(rows))
 	for _, row := range rows {
 		if row.Status != "A" || row.Turnover <= 0 {
@@ -440,14 +481,7 @@ func selectLiquidBonds(rows []issRow, top int) []string {
 		candidates = append(candidates, row)
 	}
 	sortByTurnoverDesc(candidates)
-	if top > 0 && len(candidates) > top {
-		candidates = candidates[:top]
-	}
-	codes := make([]string, 0, len(candidates))
-	for _, row := range candidates {
-		codes = append(codes, row.SecID)
-	}
-	return codes
+	return takeWithHysteresis(candidates, top, keep)
 }
 
 func parseTradeDate(value string) (time.Time, bool) {
@@ -478,7 +512,7 @@ func looksLikeSpread(secID, assetCode string) bool {
 // their most liquid live contract and keeps up to perAsset nearest live
 // contracts for each selected asset (covers the roll). Expired contracts and
 // date spreads are skipped.
-func selectOtherFutures(rows []issRow, indexAssets []string, today time.Time, topAssets, perAsset int) ([]string, error) {
+func selectOtherFutures(rows []issRow, indexAssets []string, today time.Time, topAssets, perAsset int, keep map[string]struct{}) ([]string, error) {
 	indexSet := make(map[string]struct{}, len(indexAssets))
 	for _, asset := range indexAssets {
 		indexSet[strings.ToUpper(asset)] = struct{}{}
@@ -521,14 +555,28 @@ func selectOtherFutures(rows []issRow, indexAssets []string, today time.Time, to
 		}
 		return ranks[i].code < ranks[j].code
 	})
-	if topAssets > 0 && len(ranks) > topAssets {
-		ranks = ranks[:topAssets]
+	limit := keepLimit(topAssets)
+	if limit == 0 || limit > len(ranks) {
+		limit = len(ranks)
 	}
 	if perAsset <= 0 {
 		perAsset = 1
 	}
 	selected := make(map[string]struct{})
-	for _, rank := range ranks {
+	for i := 0; i < limit; i++ {
+		rank := ranks[i]
+		take := i < topAssets
+		if !take {
+			for _, contract := range liveByAsset[rank.code] {
+				if _, ok := keep[contract.SecID]; ok {
+					take = true
+					break
+				}
+			}
+		}
+		if !take {
+			continue
+		}
 		contracts := liveByAsset[rank.code]
 		sort.Slice(contracts, func(i, j int) bool {
 			left, _ := parseTradeDate(contracts[i].LastTradeDate)
@@ -605,20 +653,6 @@ func nearestFutures(b block, assets []string, today time.Time, n int) ([]string,
 		}
 	}
 	return codes, nil
-}
-
-// futuresCodes is kept for the index futures part of the universe; the
-// securities block is fetched as part of the full FORTS payload.
-func futuresCodes(c *httpClient, today time.Time) ([]string, error) {
-	payload, err := c.getBoard(fortsURL)
-	if err != nil {
-		return nil, err
-	}
-	codes, err := nearestFutures(payload.Securities, indexFutureAssets, today, 2)
-	if err != nil {
-		return nil, err
-	}
-	return append(codes, fixedFutures...), nil
 }
 
 // buildUniverse merges lists into a sorted set without duplicates.
@@ -785,18 +819,28 @@ func main() {
 		os.Exit(1)
 	}
 
-	topShares := selectLiquidShares(shareRows, topStocks)
-	funds := selectMoneyMarketFunds(shareRows, topMoneyMarketFunds)
+	previous, err := readUniverse(*out)
+	if err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "read %s: %v\n", *out, err)
+		os.Exit(1)
+	}
+	previousSet := make(map[string]struct{}, len(previous))
+	for _, code := range previous {
+		previousSet[code] = struct{}{}
+	}
+
+	topShares := selectLiquidShares(shareRows, topStocks, previousSet)
+	funds := selectMoneyMarketFunds(shareRows, topMoneyMarketFunds, previousSet)
 	ofz := activeBondCodes(ofzRows)
-	corpBonds := selectLiquidBonds(corpRows, topCorporateBonds)
-	fxBonds := selectLiquidBonds(fxRows, topFxBonds)
-	indexFutures, err := nearestFutures(fortsPayload.Securities, indexFutureAssets, today, 2)
+	corpBonds := selectLiquidBonds(corpRows, topCorporateBonds, previousSet)
+	fxBonds := selectLiquidBonds(fxRows, topFxBonds, previousSet)
+	indexFutures, err := nearestFutures(fortsPayload.Securities, indexFutureAssets, today, futuresPerAsset)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "read index futures: %v\n", err)
 		os.Exit(1)
 	}
 	indexFutures = append(indexFutures, fixedFutures...)
-	otherFutures, err := selectOtherFutures(fortsRows, append(append([]string{}, indexFutureAssets...), "IMOEX"), today, topOtherFutureAssets, futuresPerAsset)
+	otherFutures, err := selectOtherFutures(fortsRows, append(append([]string{}, indexFutureAssets...), "IMOEX"), today, topOtherFutureAssets, futuresPerAsset, previousSet)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "read other futures: %v\n", err)
 		os.Exit(1)
@@ -820,14 +864,9 @@ func main() {
 		os.Exit(1)
 	}
 
-	current, err := readUniverse(*out)
-	if err != nil && !os.IsNotExist(err) {
-		fmt.Fprintf(os.Stderr, "read %s: %v\n", *out, err)
-		os.Exit(1)
-	}
-	added, removed := diffUniverse(current, fresh)
+	added, removed := diffUniverse(previous, fresh)
 	fmt.Printf("IMOEX: %d, top stocks: %d, OFZ TQOB: %d, TQCB: %d, TQOY: %d, index futures: %d, other futures: %d, funds: %d, universe: %d; file %s: %d\n",
-		len(imoex), len(topShares), len(ofz), len(corpBonds), len(fxBonds), len(indexFutures), len(otherFutures), len(funds), len(fresh), *out, len(current))
+		len(imoex), len(topShares), len(ofz), len(corpBonds), len(fxBonds), len(indexFutures), len(otherFutures), len(funds), len(fresh), *out, len(previous))
 	for _, code := range added {
 		fmt.Printf("+ %s\n", code)
 	}

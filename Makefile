@@ -80,17 +80,22 @@ deploy-staging-binary: staging-prepare build
 
 deploy-staging-env:
 	@set -e; \
-	test -s "$(STAGING_ENV_TMPL)" || { echo "FAIL: нет $(STAGING_ENV_TMPL)"; exit 1; }; \
-	grep -q '^EXPORT_UNIVERSE_FILE=' "$(STAGING_ENV_TMPL)" || { echo "FAIL: в $(STAGING_ENV_TMPL) нет EXPORT_UNIVERSE_FILE"; exit 1; }; \
-	if grep -q '__[A-Z_]*__' "$(STAGING_ENV_TMPL)"; then echo "FAIL: в env остались плейсхолдеры"; exit 1; fi; \
-	local_sum=$$(shasum -a 256 "$(STAGING_ENV_TMPL)" | cut -d' ' -f1); \
+	test -s "$(UNIVERSE)" || { echo "FAIL: пустой $(UNIVERSE)"; exit 1; }; \
+	count=$$(grep -cvE '^[[:space:]]*($$|#)' "$(UNIVERSE)" || true); \
+	if [ "$$count" -lt 20 ]; then echo "FAIL: вселенная из $$count кодов — похоже на сбой источника"; exit 1; fi; \
+	codes=$$(grep -vE '^[[:space:]]*($$|#)' "$(UNIVERSE)" | paste -sd, -); \
+	tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
+	sed -e "s|__EXPORT_ALL_TRADES__|$$codes|g" "$(STAGING_ENV_TMPL)" > "$$tmp"; \
+	grep -q '^EXPORT_UNIVERSE_FILE=' "$$tmp" || { echo "FAIL: в env нет EXPORT_UNIVERSE_FILE"; exit 1; }; \
+	if grep -q '__[A-Z_]*__' "$$tmp"; then echo "FAIL: в env остались плейсхолдеры"; exit 1; fi; \
+	local_sum=$$(shasum -a 256 "$$tmp" | cut -d' ' -f1); \
 	remote_sum=$$($(STAGING_SSH) $(STAGING_HOST) 'sha256sum "$(STAGING_EXPORT_ENV)" 2>/dev/null | cut -d" " -f1' || true); \
 	if [ "$$local_sum" = "$$remote_sum" ]; then \
-		echo "OK   фильтры экспортёра актуальны"; \
+		echo "OK   фильтры экспортёра актуальны ($$count кодов в fallback)"; \
 	else \
-		$(STAGING_SCP) "$(STAGING_ENV_TMPL)" "$(STAGING_HOST):$(STAGING_EXPORT_ENV).new"; \
+		$(STAGING_SCP) "$$tmp" "$(STAGING_HOST):$(STAGING_EXPORT_ENV).new"; \
 		$(STAGING_SSH) $(STAGING_HOST) 'mv "$(STAGING_EXPORT_ENV).new" "$(STAGING_EXPORT_ENV)" && chmod 600 "$(STAGING_EXPORT_ENV)"'; \
-		echo "OK   фильтры экспортёра обновлены"; \
+		echo "OK   фильтры экспортёра обновлены ($$count кодов в fallback)"; \
 	fi
 
 deploy-staging-universe-binary: staging-prepare build-universe
@@ -109,12 +114,10 @@ deploy-staging-universe-binary: staging-prepare build-universe
 deploy-staging-universe-file:
 	@set -e; \
 	test -s "$(UNIVERSE)" || { echo "FAIL: пустой $(UNIVERSE)"; exit 1; }; \
-	count=$$(grep -vc '^[[:space:]]*$$\|^[[:space:]]*#' "$(UNIVERSE)" || true); \
+	count=$$(grep -cvE '^[[:space:]]*($$|#)' "$(UNIVERSE)" || true); \
 	if [ "$$count" -lt 20 ]; then echo "FAIL: вселенная из $$count кодов — похоже на сбой источника"; exit 1; fi; \
-	local_sum=$$(shasum -a 256 "$(UNIVERSE)" | cut -d' ' -f1); \
-	remote_sum=$$($(STAGING_SSH) $(STAGING_HOST) 'sha256sum "$(STAGING_UNIVERSE_FILE)" 2>/dev/null | cut -d" " -f1' || true); \
-	if [ "$$local_sum" = "$$remote_sum" ]; then \
-		echo "OK   universe-файл на хосте актуален ($$count кодов)"; \
+	if $(STAGING_SSH) $(STAGING_HOST) 'test -s "$(STAGING_UNIVERSE_FILE)"'; then \
+		echo "OK   universe-файл на хосте уже есть — не перезаписываем более свежий"; \
 	else \
 		$(STAGING_SSH) $(STAGING_HOST) 'install -d -m 755 "$(STAGING_UNIVERSE_DIR)"'; \
 		$(STAGING_SCP) "$(UNIVERSE)" "$(STAGING_HOST):$(STAGING_UNIVERSE_FILE).new"; \
@@ -128,9 +131,13 @@ deploy-staging-universe-unit:
 	sed -e 's|__TCE_UNIVERSE_BIN__|$(STAGING_UNIVERSE_BIN)|g' \
 	    -e 's|__TCE_UNIVERSE_FILE__|$(STAGING_UNIVERSE_FILE)|g' \
 	    "$(STAGING_UNIVERSE_SERVICE_TMPL)" > "$$tmp"; \
+	if grep -q '__TCE_[A-Z_]*__' "$$tmp"; then echo "FAIL: в unit остались плейсхолдеры"; exit 1; fi; \
 	$(STAGING_SCP) "$$tmp" "$(STAGING_HOST):/etc/systemd/system/$(STAGING_UNIVERSE_SERVICE).new"; \
 	$(STAGING_SSH) $(STAGING_HOST) 'mv "/etc/systemd/system/$(STAGING_UNIVERSE_SERVICE).new" "/etc/systemd/system/$(STAGING_UNIVERSE_SERVICE)" && chmod 644 "/etc/systemd/system/$(STAGING_UNIVERSE_SERVICE)"'; \
-	$(STAGING_SCP) "$(STAGING_UNIVERSE_TIMER_TMPL)" "$(STAGING_HOST):/etc/systemd/system/$(STAGING_UNIVERSE_TIMER).new"; \
+	sed -e 's|__TCE_UNIVERSE_SERVICE__|$(STAGING_UNIVERSE_SERVICE)|g' \
+	    "$(STAGING_UNIVERSE_TIMER_TMPL)" > "$$tmp"; \
+	if grep -q '__TCE_[A-Z_]*__' "$$tmp"; then echo "FAIL: в timer остались плейсхолдеры"; exit 1; fi; \
+	$(STAGING_SCP) "$$tmp" "$(STAGING_HOST):/etc/systemd/system/$(STAGING_UNIVERSE_TIMER).new"; \
 	$(STAGING_SSH) $(STAGING_HOST) 'mv "/etc/systemd/system/$(STAGING_UNIVERSE_TIMER).new" "/etc/systemd/system/$(STAGING_UNIVERSE_TIMER)" && chmod 644 "/etc/systemd/system/$(STAGING_UNIVERSE_TIMER)"'; \
 	$(STAGING_SSH) $(STAGING_HOST) 'systemctl daemon-reload && systemctl enable --now "$(STAGING_UNIVERSE_TIMER)"'; \
 	echo "OK   $(STAGING_UNIVERSE_TIMER) установлен и включён"
@@ -142,7 +149,7 @@ deploy-staging-universe-refresh:
 	@echo "OK   $(STAGING_UNIVERSE_SERVICE): вселенная обновлена на хосте"
 
 deploy-staging-universe: deploy-staging-universe-binary deploy-staging-universe-file \
-	deploy-staging-universe-unit deploy-staging-universe-refresh
+	deploy-staging-universe-unit
 
 deploy-staging-unit:
 	@set -e; \
@@ -156,6 +163,7 @@ deploy-staging-unit:
 	echo "OK   unit установлен: $(STAGING_UNIT_PATH)"
 
 deploy-staging: staging-precheck deploy-staging-binary deploy-staging-env deploy-staging-universe deploy-staging-unit
+	@$(MAKE) deploy-staging-universe-refresh --no-print-directory || echo "WARN: transaq-universe.service не обновил вселенную — сервис продолжит со старым файлом"
 	@$(STAGING_SSH) $(STAGING_HOST) 'systemctl enable "$(STAGING_SERVICE)" && systemctl restart "$(STAGING_SERVICE)"'
 	@$(MAKE) deploy-staging-smoke --no-print-directory
 

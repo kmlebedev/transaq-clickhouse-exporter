@@ -49,8 +49,8 @@ if [ -n "$currency_filled" ]; then
     echo "transaq_securities.currency заполнено: $currency_filled строк" >&2
 fi
 
-echo "transaq_trades по доскам:" >&2
-query "SELECT board, count() AS trades, uniqExact(trimBoth(toString(sec_code))) AS codes, ifNull(toString(max(time)), '') AS last_trade FROM transaq_trades GROUP BY board ORDER BY board FORMAT TabSeparated" >&2 || true
+echo "transaq_trades по доскам за 7 дней:" >&2
+query "SELECT board, count() AS trades, uniqExact(trimBoth(toString(sec_code))) AS codes, ifNull(toString(max(time)), '') AS last_trade FROM transaq_trades WHERE time >= today() - 7 GROUP BY board ORDER BY board FORMAT TabSeparated" >&2 || true
 
 if [ ! -r "$universe_file" ]; then
     echo "FAIL: нет файла вселенной $universe_file" >&2
@@ -58,15 +58,20 @@ if [ ! -r "$universe_file" ]; then
 fi
 universe_count=$(grep -vE '^[[:space:]]*($|#)' "$universe_file" | sed -E 's/[[:space:]]+//g' | sort -u | wc -l | tr -d ' ')
 universe_mtime=$(stat -c '%y' "$universe_file" 2>/dev/null || date)
+universe_mtime_epoch=$(stat -c '%Y' "$universe_file" 2>/dev/null || echo 0)
 echo "universe-файл: $universe_file, кодов: $universe_count, mtime: $universe_mtime" >&2
+age_sec=$(( $(date +%s) - universe_mtime_epoch ))
+if [ "$universe_mtime_epoch" -gt 0 ] && [ "$age_sec" -gt 345600 ]; then
+    echo "WARN: universe-файл не обновлялся более 4 суток — проверьте transaq-universe.timer/service" >&2
+fi
 
 catalog=$(query "SELECT DISTINCT trimBoth(toString(seccode)) FROM transaq_securities FINAL ORDER BY 1")
 missing=$(comm -23 \
     <(grep -vE '^[[:space:]]*($|#)' "$universe_file" | sed -E 's/[[:space:]]+//g' | sort -u) \
     <(printf '%s\n' "$catalog" | sort -u) || true)
 if [ -n "$missing" ]; then
-    echo "FAIL: кодов вселенной нет в transaq_securities:" >&2
+    echo "WARN: кодов вселенной пока нет в transaq_securities (снимок каталога мог отстать от файла):" >&2
     printf '%s\n' "$missing" >&2
-    exit 1
+else
+    echo "OK   все коды вселенной есть в transaq_securities" >&2
 fi
-echo "OK   все коды вселенной есть в transaq_securities" >&2

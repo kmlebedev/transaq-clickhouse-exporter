@@ -61,6 +61,9 @@ func loadExportConfig() (exportConfig, error) {
 	if path == "" {
 		return cfg, nil
 	}
+	if cfg.AllTradesAll {
+		log.Warnf("EXPORT_ALL_TRADES=ALL takes precedence over EXPORT_UNIVERSE_FILE=%s", path)
+	}
 	codes, err := readTradeUniverseFile(path)
 	if err != nil {
 		return cfg, err
