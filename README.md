@@ -69,7 +69,7 @@
 
 Пример сбора ОФЗ: `EXPORT_SEC_BOARDS=TQCB,TQOB EXPORT_SEC_CODES=ALL EXPORT_SEC_INFO_NAMES=ALL EXPORT_ALL_TRADES=ALL`.
 
-Пример L2-стакана облигаций: `EXPORT_SEC_BOARDS=TQCB,TQOB,TQOY EXPORT_ORDERBOOK_CODES=ALL` (или board-aware файл `EXPORT_ORDERBOOK_UNIVERSE_FILE`). Подписки стакана режутся существующими батчами по 500; ошибка любого батча логируется с номером батча и лимитом и завершает сессию, не выдавая частичную `ALL`-подписку за полную. Каждое подключение получает новый `session_id` UUID; `seq` назначается в порядке callback, `observed_at`/`recv_ts` — UTC ms/μs наблюдения и получения экспортёром (не биржевое время). Идентичность бумаги — `(board, sec_code)`; `secid` session-local, поздний каталог идентичность не меняет, неизвестный символ не порождает событие с пустым ключом.
+Пример L2-стакана облигаций: `EXPORT_SEC_BOARDS=TQCB,TQOB,TQOY EXPORT_ORDERBOOK_CODES=ALL` (или board-aware файл `EXPORT_ORDERBOOK_UNIVERSE_FILE`). Подписки стакана (а также legacy gRPC `quotations`/`quotes`) режутся существующими батчами по 500; ошибка любого батча логируется с лентой, номером батча и лимитом и завершает сессию, не выдавая частичную `ALL`-подписку за полную. Включённый стакан с нулевым совпадением каталога останавливает сессию; явные `BOARD:SECCODE` вне каталога дают warning `requested/matched/missing` с ограниченным списком missing. Каждое подключение получает новый `session_id` UUID; `seq` назначается в порядке callback, `observed_at`/`recv_ts` — UTC ms/μs наблюдения и получения экспортёром (не биржевое время). Идентичность бумаги — `(board, sec_code)`; `secid` session-local, поздний каталог идентичность не меняет, неизвестный символ не порождает событие с пустым ключом.
 
 ## Облигации: валюта и история `sec_info`
 

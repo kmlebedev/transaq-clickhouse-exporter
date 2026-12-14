@@ -1,11 +1,14 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
+
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 func testCatalog() Catalog {
@@ -611,4 +614,70 @@ func TestConfigLoaderFirstTradeUniverseErrorIsReturned(t *testing.T) {
 	if cfg, err := loader.Load(); err == nil {
 		t.Fatalf("first Load with missing trade universe file must fail, got cfg=%+v", cfg)
 	}
+}
+
+func TestExportPlanOrderbookWarnsMissingExplicitSymbols(t *testing.T) {
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "TQCB:TQCB1,TQCB:MISSING,TQOB:UNKNOWN")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+
+	cfg, err := loadExportConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+
+	plan := buildExportPlan(orderbookTestCatalog(), cfg)
+	if got := quoteSymbols(plan); len(got) != 1 || got[0] != (Symbol{Board: "TQCB", SecCode: "TQCB1"}) {
+		t.Fatalf("quotes = %+v, want only TQCB1", got)
+	}
+	var messages []string
+	for _, entry := range hook.AllEntries() {
+		messages = append(messages, entry.Message)
+		if strings.Contains(entry.Message, "orderbook") {
+			for _, want := range []string{"requested 3", "matched 1", "missing 2", "TQCB:MISSING", "TQOB:UNKNOWN"} {
+				if !strings.Contains(entry.Message, want) {
+					t.Fatalf("warning = %q, want %q; logs=%q", entry.Message, want, messages)
+				}
+			}
+			return
+		}
+	}
+	t.Fatalf("orderbook requested/matched/missing warning not logged; logs=%q", messages)
+}
+
+func TestExportPlanOrderbookMissingLogIsBounded(t *testing.T) {
+	cfg := baseExportConfig()
+	cfg.OrderbookSymbols = make([]Symbol, 0, 25)
+	for i := 1; i <= 25; i++ {
+		cfg.OrderbookSymbols = append(cfg.OrderbookSymbols, Symbol{Board: "TQCB", SecCode: fmt.Sprintf("MISS%02d", i)})
+	}
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+
+	plan := buildExportPlan(orderbookTestCatalog(), cfg)
+	if len(plan.Quotes) != 0 {
+		t.Fatalf("quotes = %+v, want none", plan.Quotes)
+	}
+	var messages []string
+	for _, entry := range hook.AllEntries() {
+		messages = append(messages, entry.Message)
+		if strings.Contains(entry.Message, "orderbook") {
+			for _, want := range []string{"requested 25", "matched 0", "missing 25", "(+15 more)"} {
+				if !strings.Contains(entry.Message, want) {
+					t.Fatalf("warning = %q, want %q; logs=%q", entry.Message, want, messages)
+				}
+			}
+			if strings.Contains(entry.Message, "MISS25") {
+				t.Fatalf("missing list is not bounded: %q", entry.Message)
+			}
+			return
+		}
+	}
+	t.Fatalf("bounded orderbook warning not logged; logs=%q", messages)
 }

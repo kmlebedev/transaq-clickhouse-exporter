@@ -190,6 +190,9 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 		catalogSize = len(catalog.Securities)
 		index = newCatalogIndex(catalog)
 		plan = buildExportPlan(catalog, cfg)
+		if err := validateOrderbookPlan(cfg, plan, catalogSize); err != nil {
+			return err
+		}
 		if err := insertSecurities(ctx, plan.Securities); err != nil {
 			return fmt.Errorf("insert securities: %w", err)
 		}

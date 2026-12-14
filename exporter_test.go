@@ -470,3 +470,54 @@ func TestRunExporterFirstConfigErrorStopsStartup(t *testing.T) {
 		t.Fatalf("provider opened %d times despite config error", provider.opens)
 	}
 }
+
+func TestRunExporterSessionFailsOrderbookZeroMatches(t *testing.T) {
+	cases := []struct {
+		name  string
+		codes string
+		cat   Catalog
+	}{
+		{
+			name:  "ALL",
+			codes: "ALL",
+			cat: Catalog{Securities: []Security{
+				{SecID: 10, Active: false, SecCode: "TQCBINACTIVE", Board: "TQCB", SecType: "BOND"},
+			}},
+		},
+		{
+			name:  "explicit",
+			codes: "TQCB:MISSING",
+			cat:   orderbookTestCatalog(),
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			previousConnect := connect
+			connect = &recordingConn{}
+			defer func() { connect = previousConnect }()
+
+			t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+			t.Setenv("EXPORT_ALL_TRADES", "TQCBINACTIVE,TQCB1")
+			t.Setenv("EXPORT_UNIVERSE_FILE", "")
+			t.Setenv("EXPORT_SEC_CODES", "")
+			t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+			t.Setenv("EXPORT_ORDERBOOK_CODES", tc.codes)
+			t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+
+			cfg, err := loadExportConfig()
+			if err != nil {
+				t.Fatal(err)
+			}
+			session := &catalogSession{catalog: tc.cat, subscribed: make(chan Subscription, 1)}
+			ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			defer cancel()
+			err = runExporterSession(ctx, session, cfg)
+			if err == nil || !strings.Contains(err.Error(), "orderbook") {
+				t.Fatalf("error = %v, want orderbook zero-match failure", err)
+			}
+			if session.subscribedN != 0 {
+				t.Fatalf("subscribe calls = %d, want 0 after orderbook mismatch", session.subscribedN)
+			}
+		})
+	}
+}

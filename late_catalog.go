@@ -48,7 +48,7 @@ func (s *secIDSet) snapshot() map[int]struct{} {
 // longer freezes the feed on the first section (ofz-market/1.8).
 func subscribeLateCatalog(ctx context.Context, session Session, cfg exportConfig, kinds []CandleKind,
 	added []Security, subscribed *secIDSet) (exportPlan, error) {
-	plan := buildExportPlan(Catalog{Securities: added, CandleKinds: kinds}, cfg)
+	plan := buildExportPlanQuiet(Catalog{Securities: added, CandleKinds: kinds}, cfg)
 	if err := insertSecurities(ctx, plan.Securities); err != nil {
 		return plan, fmt.Errorf("insert late securities: %w", err)
 	}

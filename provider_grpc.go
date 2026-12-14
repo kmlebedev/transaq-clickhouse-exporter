@@ -582,16 +582,86 @@ func (s *grpcSession) Subscribe(ctx context.Context, sub Subscription) error {
 	if len(allTrades) == 0 && len(quotations) == 0 && len(quotes) == 0 {
 		return nil
 	}
-	_, err := s.sendCommand(ctx, commands.Command{
-		Id:         "subscribe",
-		AllTrades:  commands.SubAllTrades{Items: allTrades},
-		Quotations: quotations,
-		Quotes:     quotes,
-	})
-	if err != nil {
-		return fmt.Errorf("subscribe: %w", err)
+	if len(allTrades) <= nativeSubscribeBatch && len(quotations) <= nativeSubscribeBatch && len(quotes) <= nativeSubscribeBatch {
+		_, err := s.sendCommand(ctx, commands.Command{
+			Id:         "subscribe",
+			AllTrades:  commands.SubAllTrades{Items: allTrades},
+			Quotations: quotations,
+			Quotes:     quotes,
+		})
+		if err != nil {
+			return fmt.Errorf("subscribe: %w", err)
+		}
+		log.Infof("Subscribe trades %d, quotations %d, quotes %d", len(allTrades), len(quotations), len(quotes))
+		return nil
+	}
+	if err := s.sendSubscribeBatches(ctx, allTrades, quotations, quotes); err != nil {
+		return err
 	}
 	log.Infof("Subscribe trades %d, quotations %d, quotes %d", len(allTrades), len(quotations), len(quotes))
+	return nil
+}
+
+func chunkItems[T any](items []T, size int) [][]T {
+	if len(items) == 0 {
+		return nil
+	}
+	chunks := make([][]T, 0, (len(items)+size-1)/size)
+	for start := 0; start < len(items); start += size {
+		end := start + size
+		if end > len(items) {
+			end = len(items)
+		}
+		chunks = append(chunks, items[start:end])
+	}
+	return chunks
+}
+
+func (s *grpcSession) sendSubscribeBatches(ctx context.Context, allTrades []int, quotations, quotes []commands.SubSecurity) error {
+	type subscribeBatch struct {
+		feed    string
+		index   int
+		total   int
+		size    int
+		symbols int
+		command commands.Command
+	}
+	var batches []subscribeBatch
+	if chunks := chunkItems(allTrades, nativeSubscribeBatch); len(chunks) > 0 {
+		for i, chunk := range chunks {
+			batches = append(batches, subscribeBatch{
+				feed: "alltrades", index: i + 1, total: len(chunks), size: len(chunk), symbols: len(allTrades),
+				command: commands.Command{Id: "subscribe", AllTrades: commands.SubAllTrades{Items: chunk}},
+			})
+		}
+	}
+	if chunks := chunkItems(quotations, nativeSubscribeBatch); len(chunks) > 0 {
+		for i, chunk := range chunks {
+			batches = append(batches, subscribeBatch{
+				feed: "quotations", index: i + 1, total: len(chunks), size: len(chunk), symbols: len(quotations),
+				command: commands.Command{Id: "subscribe", Quotations: chunk},
+			})
+		}
+	}
+	if chunks := chunkItems(quotes, nativeSubscribeBatch); len(chunks) > 0 {
+		for i, chunk := range chunks {
+			batches = append(batches, subscribeBatch{
+				feed: "quotes", index: i + 1, total: len(chunks), size: len(chunk), symbols: len(quotes),
+				command: commands.Command{Id: "subscribe", Quotes: chunk},
+			})
+		}
+	}
+	for _, batch := range batches {
+		if batch.total > 1 && batch.index == 1 {
+			log.Infof("TRANSAQ subscribe %s: %d symbols in %d batches (batch limit %d)", batch.feed, batch.symbols, batch.total, nativeSubscribeBatch)
+		}
+		if _, err := s.sendCommand(ctx, batch.command); err != nil {
+			log.Errorf("TRANSAQ subscribe %s batch %d/%d failed (%d symbols, limit %d): %v",
+				batch.feed, batch.index, batch.total, batch.size, nativeSubscribeBatch, err)
+			return fmt.Errorf("subscribe %s batch %d/%d (%d of %d symbols, limit %d): %w",
+				batch.feed, batch.index, batch.total, batch.size, batch.symbols, nativeSubscribeBatch, err)
+		}
+	}
 	return nil
 }
 

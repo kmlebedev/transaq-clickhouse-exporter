@@ -384,11 +384,76 @@ type secInfoKey struct {
 	SecCode string
 }
 
+const orderbookMissingLogLimit = 10
+
+func orderbookEnabled(cfg exportConfig) bool {
+	return cfg.OrderbookAll || len(cfg.OrderbookSymbols) > 0
+}
+
+// validateOrderbookPlan rejects an enabled orderbook that matched no catalog
+// securities: a partial night catalog must not silently run without L2.
+func validateOrderbookPlan(cfg exportConfig, plan exportPlan, catalogSize int) error {
+	if !orderbookEnabled(cfg) || len(plan.Quotes) > 0 {
+		return nil
+	}
+	if cfg.OrderbookAll {
+		return fmt.Errorf("TRANSAQ catalog is not ready: orderbook is enabled (ALL on boards %s) but quotes subscription is empty among %d catalog securities", strings.Join(cfg.Boards, ","), catalogSize)
+	}
+	return fmt.Errorf("TRANSAQ catalog is not ready: orderbook is enabled (%d requested symbols) but quotes subscription is empty among %d catalog securities", len(cfg.OrderbookSymbols), catalogSize)
+}
+
+func warnMissingOrderbookSymbols(cfg exportConfig, plan exportPlan) {
+	if cfg.OrderbookAll || len(cfg.OrderbookSymbols) == 0 {
+		return
+	}
+	matched := make(map[Symbol]struct{}, len(plan.Quotes))
+	for _, sec := range plan.Quotes {
+		matched[sec.Symbol()] = struct{}{}
+	}
+	seen := make(map[Symbol]struct{}, len(cfg.OrderbookSymbols))
+	missing := make([]Symbol, 0)
+	requested := 0
+	for _, symbol := range cfg.OrderbookSymbols {
+		if _, ok := seen[symbol]; ok {
+			continue
+		}
+		seen[symbol] = struct{}{}
+		requested++
+		if _, ok := matched[symbol]; !ok {
+			missing = append(missing, symbol)
+		}
+	}
+	if len(missing) == 0 {
+		return
+	}
+	listed := missing
+	suffix := ""
+	if len(listed) > orderbookMissingLogLimit {
+		listed = listed[:orderbookMissingLogLimit]
+		suffix = fmt.Sprintf(" (+%d more)", len(missing)-orderbookMissingLogLimit)
+	}
+	names := make([]string, 0, len(listed))
+	for _, symbol := range listed {
+		names = append(names, symbol.String())
+	}
+	log.Warnf("TRANSAQ orderbook: requested %d, matched %d, missing %d: %s%s",
+		requested, requested-len(missing), len(missing), strings.Join(names, ", "), suffix)
+}
+
 // buildExportPlan reproduces the selection rules of the old updateSecurities:
 // boards and codes, the ALL and positions modes, bond sec_info suffixes and the
 // candle period filter. Securities for the ClickHouse snapshot are collected
 // independently of the feed selection.
 func buildExportPlan(catalog Catalog, cfg exportConfig) exportPlan {
+	plan := buildExportPlanQuiet(catalog, cfg)
+	warnMissingOrderbookSymbols(cfg, plan)
+	return plan
+}
+
+// buildExportPlanQuiet is buildExportPlan without the full-catalog missing
+// symbol warning; late catalog sections use it to avoid warning about symbols
+// that are already subscribed from the initial catalog.
+func buildExportPlanQuiet(catalog Catalog, cfg exportConfig) exportPlan {
 	plan := exportPlan{CandleCount: cfg.CandleCount}
 	seenTrades := make(map[int]struct{})
 	seenSecInfo := make(map[secInfoKey]struct{})

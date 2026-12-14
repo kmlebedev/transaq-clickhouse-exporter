@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	logtest "github.com/sirupsen/logrus/hooks/test"
 
 	tcClient "github.com/kmlebedev/txmlconnector/client"
 	"github.com/kmlebedev/txmlconnector/client/commands"
@@ -508,5 +511,97 @@ func TestGRPCLateCatalogKeepsIdentity(t *testing.T) {
 		if !ok || quotes.Seq != wantSeq || quotes.Board != "TQBR" || quotes.SecCode != "SBER" {
 			t.Fatalf("event %d = %+v, want TQBR:SBER seq %d", i, event, wantSeq)
 		}
+	}
+}
+
+func addGRPCSecurities(session *grpcSession, count int) []Symbol {
+	items := make([]Security, 0, count)
+	symbols := make([]Symbol, 0, count)
+	for i := 1; i <= count; i++ {
+		code := fmt.Sprintf("B%04d", i)
+		items = append(items, Security{SecID: i, Active: true, Board: "TQCB", SecCode: code})
+		symbols = append(symbols, Symbol{Board: "TQCB", SecCode: code})
+	}
+	session.addSecurities(items)
+	return symbols
+}
+
+func grpcCommands(rpc *fakeConnectServiceClient) []string {
+	rpc.mu.Lock()
+	defer rpc.mu.Unlock()
+	return append([]string(nil), rpc.commands...)
+}
+
+func TestGRPCSessionSubscribeQuotesBatches(t *testing.T) {
+	rpc := newFakeConnectServiceClient()
+	session := newGRPCSession(newTestTCClient(rpc))
+	symbols := addGRPCSecurities(session, 1001)
+	if err := session.Subscribe(context.Background(), Subscription{Quotes: symbols}); err != nil {
+		t.Fatal(err)
+	}
+	commands := grpcCommands(rpc)
+	if len(commands) != 3 {
+		t.Fatalf("commands = %d, want 3 batches: %q", len(commands), commands)
+	}
+	wantSizes := []int{500, 500, 1}
+	for i, command := range commands {
+		if !strings.Contains(command, "<quotes>") {
+			t.Fatalf("command %d = %q, want <quotes>", i, command)
+		}
+		if got := strings.Count(command, "<secid>"); got != wantSizes[i] {
+			t.Fatalf("command %d secids = %d, want %d: %q", i, got, wantSizes[i], command)
+		}
+	}
+}
+
+func TestGRPCSessionSubscribeQuotationsBatches(t *testing.T) {
+	rpc := newFakeConnectServiceClient()
+	session := newGRPCSession(newTestTCClient(rpc))
+	symbols := addGRPCSecurities(session, 501)
+	if err := session.Subscribe(context.Background(), Subscription{Quotations: symbols}); err != nil {
+		t.Fatal(err)
+	}
+	commands := grpcCommands(rpc)
+	if len(commands) != 2 {
+		t.Fatalf("commands = %d, want 2 batches: %q", len(commands), commands)
+	}
+	wantSizes := []int{500, 1}
+	for i, command := range commands {
+		if !strings.Contains(command, "<quotations>") {
+			t.Fatalf("command %d = %q, want <quotations>", i, command)
+		}
+		if got := strings.Count(command, "<secid>"); got != wantSizes[i] {
+			t.Fatalf("command %d secids = %d, want %d: %q", i, got, wantSizes[i], command)
+		}
+	}
+}
+
+func TestGRPCSessionSubscribeQuoteBatchFailureLogsLimit(t *testing.T) {
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+	rpc := newFakeConnectServiceClient()
+	rpc.failContains = "<secid>501</secid>"
+	session := newGRPCSession(newTestTCClient(rpc))
+	symbols := addGRPCSecurities(session, 1001)
+	err := session.Subscribe(context.Background(), Subscription{Quotes: symbols})
+	if err == nil {
+		t.Fatal("want error for failed quotes batch")
+	}
+	for _, want := range []string{"quotes", "batch 2/3", "limit 500"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, want %q", err, want)
+		}
+	}
+	if commands := grpcCommands(rpc); len(commands) != 2 {
+		t.Fatalf("commands = %d, want stop after failed batch 2", len(commands))
+	}
+	found := false
+	for _, entry := range hook.AllEntries() {
+		if strings.Contains(entry.Message, "batch 2/3") && strings.Contains(entry.Message, "limit 500") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("batch failure log with limit 500 not found")
 	}
 }
