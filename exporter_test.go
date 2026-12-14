@@ -441,3 +441,32 @@ func TestRunExporterReloadsOrderbookUniverseOnReconnect(t *testing.T) {
 		t.Fatalf("second quotes = %+v", second.Quotes)
 	}
 }
+
+func TestRunExporterFirstConfigErrorStopsStartup(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "orderbook.txt")
+	if err := os.WriteFile(path, []byte("TQCB:TQCB1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "ALL")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "ALL")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", path)
+
+	provider := &fakeProvider{factory: func(int) (Session, error) {
+		return &fakeSession{run: func(context.Context, func(Event) error) error { return nil }}, nil
+	}}
+	loader := newConfigLoader(loadExportConfig)
+	err := runExporterWithConfigLoader(context.Background(), provider, loader.Load, defaultReconnectConfig())
+	if err == nil {
+		t.Fatal("startup with conflicting L2 config must fail")
+	}
+	if !strings.Contains(err.Error(), "EXPORT_ORDERBOOK_CODES") || !strings.Contains(err.Error(), "EXPORT_ORDERBOOK_UNIVERSE_FILE") {
+		t.Fatalf("error = %v, want L2 conflict", err)
+	}
+	if provider.opens != 0 {
+		t.Fatalf("provider opened %d times despite config error", provider.opens)
+	}
+}

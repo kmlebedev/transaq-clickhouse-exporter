@@ -119,21 +119,24 @@ func (c reconnectConfig) normalized() reconnectConfig {
 
 // runExporter supervises the selected provider with a fixed configuration.
 func runExporter(ctx context.Context, provider Provider, cfg exportConfig, reconnect reconnectConfig) error {
-	return runExporterWithConfigLoader(ctx, provider, func() exportConfig { return cfg }, reconnect)
+	return runExporterWithConfigLoader(ctx, provider, func() (exportConfig, error) { return cfg, nil }, reconnect)
 }
 
 // runExporterWithConfigLoader supervises the selected provider: it reloads the
 // export configuration before every session, opens the session, runs the
 // export session on it and reopens the provider with an exponential backoff
 // after a failure. The retry delay resets after a stable session.
-func runExporterWithConfigLoader(ctx context.Context, provider Provider, load func() exportConfig, reconnect reconnectConfig) error {
+func runExporterWithConfigLoader(ctx context.Context, provider Provider, load func() (exportConfig, error), reconnect reconnectConfig) error {
 	reconnect = reconnect.normalized()
 	delay := reconnect.RetryMin
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
-		cfg := load()
+		cfg, err := load()
+		if err != nil {
+			return fmt.Errorf("load export config: %w", err)
+		}
 		session, err := provider.Open(ctx)
 		if err != nil {
 			if ctx.Err() != nil {

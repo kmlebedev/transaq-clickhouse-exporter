@@ -257,8 +257,10 @@ func readTradeUniverseFile(path string) (map[string]struct{}, error) {
 	return codes, nil
 }
 
-// configLoader caches the last successfully loaded export configuration. If a
-// reload fails (for example, the universe file is temporarily missing or
+// configLoader caches the last successfully loaded export configuration. The
+// first Load error is returned to the caller so startup cannot silently run
+// with a disabled or partial feed selection. If a reload fails after a
+// successful load (for example, the universe file is temporarily missing or
 // corrupt), the previous configuration is kept so a reconnect never loses the
 // subscription.
 type configLoader struct {
@@ -271,15 +273,15 @@ func newConfigLoader(load func() (exportConfig, error)) *configLoader {
 	return &configLoader{load: load}
 }
 
-func (l *configLoader) Load() exportConfig {
+func (l *configLoader) Load() (exportConfig, error) {
 	cfg, err := l.load()
 	if err != nil {
 		if l.have {
-			log.Warnf("reload export config: %v; keeping previous %d trade codes", err, len(l.last.AllTradesCodes))
-			return l.last
+			log.Warnf("reload export config: %v; keeping previous %d trade codes, %d orderbook symbols",
+				err, len(l.last.AllTradesCodes), len(l.last.OrderbookSymbols))
+			return l.last, nil
 		}
-		log.Warnf("load export config: %v; using environment settings", err)
-		return cfg
+		return exportConfig{}, err
 	}
 	if cfg.UniverseFile != "" && (!l.have || l.last.UniverseFile != cfg.UniverseFile ||
 		!sameCodeSet(l.last.AllTradesCodes, cfg.AllTradesCodes)) {
@@ -295,7 +297,7 @@ func (l *configLoader) Load() exportConfig {
 	}
 	l.last = cfg
 	l.have = true
-	return cfg
+	return cfg, nil
 }
 
 func sameCodeSet(left, right map[string]struct{}) bool {

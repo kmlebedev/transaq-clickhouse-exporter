@@ -274,14 +274,20 @@ func TestConfigLoaderKeepsLastGoodConfig(t *testing.T) {
 	t.Setenv("EXPORT_UNIVERSE_FILE", path)
 	loader := newConfigLoader(loadExportConfig)
 
-	first := loader.Load()
+	first, err := loader.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := first.AllTradesCodes["SBER"]; !ok {
 		t.Fatalf("first config = %+v", first.AllTradesCodes)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	second := loader.Load()
+	second, err := loader.Load()
+	if err != nil {
+		t.Fatalf("reload failure must keep last-good config, got error: %v", err)
+	}
 	if _, ok := second.AllTradesCodes["SBER"]; !ok {
 		t.Fatalf("reload failure lost previous config: %+v", second.AllTradesCodes)
 	}
@@ -501,15 +507,108 @@ func TestConfigLoaderKeepsLastGoodOrderbookConfig(t *testing.T) {
 	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", path)
 	loader := newConfigLoader(loadExportConfig)
 
-	first := loader.Load()
+	first, err := loader.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if got := quoteSymbols(buildExportPlan(orderbookTestCatalog(), first)); len(got) != 1 || got[0] != (Symbol{Board: "TQCB", SecCode: "TQCB1"}) {
 		t.Fatalf("first orderbook quotes = %+v", got)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	second := loader.Load()
+	second, err := loader.Load()
+	if err != nil {
+		t.Fatalf("reload failure must keep last-good orderbook config, got error: %v", err)
+	}
 	if got := quoteSymbols(buildExportPlan(orderbookTestCatalog(), second)); len(got) != 1 || got[0] != (Symbol{Board: "TQCB", SecCode: "TQCB1"}) {
 		t.Fatalf("reload failure lost orderbook config: %+v", got)
+	}
+}
+
+func TestConfigLoaderFirstOrderbookConflictReturnsError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "orderbook.txt")
+	if err := os.WriteFile(path, []byte("TQCB:TQCB1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "ALL")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "ALL")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", path)
+
+	loader := newConfigLoader(loadExportConfig)
+	cfg, err := loader.Load()
+	if err == nil {
+		t.Fatalf("first Load with conflicting orderbook sources must fail, got cfg=%+v", cfg)
+	}
+	if !strings.Contains(err.Error(), "EXPORT_ORDERBOOK_CODES") || !strings.Contains(err.Error(), "EXPORT_ORDERBOOK_UNIVERSE_FILE") {
+		t.Fatalf("error = %v, want both source names", err)
+	}
+	if plan := buildExportPlan(orderbookTestCatalog(), cfg); len(plan.Quotes) != 0 {
+		t.Fatalf("failed first Load returned L2 selection: %+v", plan.Quotes)
+	}
+}
+
+func TestConfigLoaderFirstInvalidOrderbookFileReturnsError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "orderbook.txt")
+	if err := os.WriteFile(path, []byte("SBER\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", path)
+
+	loader := newConfigLoader(loadExportConfig)
+	if cfg, err := loader.Load(); err == nil {
+		t.Fatalf("first Load with invalid orderbook universe file must fail, got cfg=%+v", cfg)
+	}
+}
+
+func TestConfigLoaderKeepsLastGoodOrderbookOnReloadConflict(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "orderbook.txt")
+	if err := os.WriteFile(path, []byte("TQCB:TQCB1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", path)
+	loader := newConfigLoader(loadExportConfig)
+
+	if _, err := loader.Load(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "ALL")
+	second, err := loader.Load()
+	if err != nil {
+		t.Fatalf("reload conflict must keep last-good config, got error: %v", err)
+	}
+	if got := quoteSymbols(buildExportPlan(orderbookTestCatalog(), second)); len(got) != 1 || got[0] != (Symbol{Board: "TQCB", SecCode: "TQCB1"}) {
+		t.Fatalf("reload conflict lost orderbook config: %+v", got)
+	}
+}
+
+func TestConfigLoaderFirstTradeUniverseErrorIsReturned(t *testing.T) {
+	t.Setenv("EXPORT_SEC_BOARDS", "TQBR")
+	t.Setenv("EXPORT_ALL_TRADES", "SBER")
+	t.Setenv("EXPORT_UNIVERSE_FILE", filepath.Join(t.TempDir(), "missing.txt"))
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+
+	loader := newConfigLoader(loadExportConfig)
+	if cfg, err := loader.Load(); err == nil {
+		t.Fatalf("first Load with missing trade universe file must fail, got cfg=%+v", cfg)
 	}
 }
