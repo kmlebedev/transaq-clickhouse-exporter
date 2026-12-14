@@ -13,9 +13,14 @@ systemd-юнит и файл несекретных фильтров; секре
 |---|---|
 | `/root/bin/transaq-clickhouse-exporter` | бинарник, запускает systemd |
 | `/root/bin/transaq-clickhouse-exporter.bak` | предыдущая версия для `rollback-staging` |
-| `/etc/systemd/system/transaq-clickhouse-exporter.service` | юнит |
+| `/root/bin/transaq-universe` | генератор вселенной подписки из MOEX ISS |
+| `/root/bin/transaq-universe.bak` | предыдущая версия генератора |
+| `/etc/systemd/system/transaq-clickhouse-exporter.service` | юнит экспортёра |
+| `/etc/systemd/system/transaq-universe.service` | oneshot-обновление вселенной |
+| `/etc/systemd/system/transaq-universe.timer` | таймер обновления (будни 23:55 МСК) |
 | `/etc/transaq-clickhouse-exporter.env` | **секреты, создаёт владелец** (600), деплой не пишет |
 | `/etc/transaq-clickhouse-exporter.export.env` | **фильтры подписки**, ставит `deploy-staging-env` (600) |
+| `/etc/transaq-clickhouse-exporter/universe-imoex-ofz.txt` | текущая вселенная кодов, обновляется таймером |
 
 ## Одноразово: секреты
 
@@ -34,9 +39,10 @@ ssh palmshell 'install -m 600 /dev/null /etc/transaq-clickhouse-exporter.env'
 ## Порядок
 
 ```bash
-make universe-check      # вселенная не устарела? (exit 1, если ISS разошёлся)
-make deploy-staging      # precheck → бинарь → env → юнит → restart → smoke
-make deploy-staging-check # счётчики, свежесть ленты и покрытие вселенной
+make universe-refresh    # пересобрать локальный снимок из MOEX ISS
+make universe-check      # локальный снимок не устарел? (exit 1, если ISS разошёлся)
+make deploy-staging      # precheck → бинарь → env → universe/таймер → юнит → restart → smoke
+make deploy-staging-check # счётчики, свежесть ленты, доски, миграции и покрытие вселенной
 make deploy-staging-status
 make deploy-staging-logs
 make rollback-staging    # вернуть .bak и перезапустить
@@ -53,21 +59,41 @@ make rollback-staging    # вернуть .bak и перезапустить
 
 ## Вселенная подписки
 
-`universe-imoex-ofz.txt` — строгий список кодов: 44 бумаги IMOEX + 61 ОФЗ доски
-TQOB, индексные фьючерсы доски FUT (по два ближайших квартальных контракта
-MIX, RTS и MXI плюс вечный IMOEXF) и фонды денежного рынка AKMM, LQDT, SBMM
-(доска TQBR). Он подставляется в `EXPORT_ALL_TRADES` (экспортёр сравнивает
-`seccode` точно), поэтому:
+`universe-imoex-ofz.txt` — строгий список кодов (по одному на строку), который
+собирается из MOEX ISS по обороту текущей сессии:
 
-- **обновлять раз в квартал** — после экспирации фьючерсов и перед
-  ребалансировкой индекса (третья неделя марта, июня, сентября, декабря) — и
-  **на каждый новый выпуск ОФЗ**. Два контракта в подписке покрывают ролл:
-  после экспирации ближнего лента продолжает писать следующий;
+- **акции**: constituents IMOEX ∪ топ-50 акций TQBR (`SECTYPE` 1/2, `STATUS=A`);
+- **индексные фьючерсы**: MIX, RTS, MXI — по два ближайших квартальных
+  контракта + вечный IMOEXF;
+- **прочие фьючерсы**: топ-20 ASSETCODE FORTS по обороту (без MIX/RTS/MXI/IMOEX),
+  до двух ближайших живых контрактов на актив; спреды и истёкшие отбрасываются;
+- **фонды денежного рынка**: топ-10 рублёвых БПИФ TQBR по обороту (по названию,
+  без юаневых/золотых/валютных);
+- **облигации**: все активные TQOB (ОФЗ), топ-100 активных TQCB по обороту,
+  топ-20 активных TQOY по обороту (включая юаневые ОФЗ).
+
+Доски подписки — `EXPORT_SEC_BOARDS=TQBR,TQCB,TQOB,TQOY,FUT`. В env задан
+`EXPORT_UNIVERSE_FILE=/etc/transaq-clickhouse-exporter/universe-imoex-ofz.txt`;
+литеральный список в `EXPORT_ALL_TRADES` не используется. Экспортёр читает файл
+заново перед каждым открытием сессии, поэтому новый список применяется после
+реконнекта (или рестарта) без ручного деплоя env.
+
+Обновление файла на хосте автономно:
+
+- systemd-таймер `transaq-universe.timer` запускает `transaq-universe.service`
+  по будням в 23:55 МСК после вечерней сессии; `make deploy-staging` включает
+  таймер и один раз запускает сервис для проверки;
+- `transaq-universe` ходит в MOEX ISS с встроенными публичными корнями
+  Минцифры (системное хранилище palmshell не доверяет цепочке ISS), пишет файл
+  атомарно (временный файл + rename); при ошибке сети/разбора/пустой выборке
+  прежний файл сохраняется, экспортёр продолжает работать со старым списком;
+- `make universe-refresh` обновляет локальный снимок в репозитории и печатает
+  добавленные/убывшие коды; `make universe-check` проверяет актуальность снимка;
+  `make deploy-staging-check` читает файл на хосте, сверяет коды с
+  `transaq_securities` и печатает состояние таблиц/досок;
 - устаревший список не даёт ошибки: пропущенный инструмент просто не
-  подписывается и не попадает в ленту. Проверка — `make deploy-staging-check`
-  (сверка кодов с `transaq_securities`) и `make universe-check` в CI/руками;
-- `make universe-refresh` перезаписывает файл из MOEX ISS и печатает
-  добавленные/убывшие коды.
+  подписывается и не попадает в ленту; после изменения ликвидности или
+  экспирации фьючерсов таймер обновит список в ближайший будний вечер.
 
 `EXPORT_SEC_CODES` намеренно пуст: котировки и история свечей не подписываются
 (L2 вне scope пункта `ofz-market/1.5`). `EXPORT_SEC_INFO_NAMES=ALL` оставлен,
@@ -82,7 +108,9 @@ MIX, RTS и MXI плюс вечный IMOEXF) и фонды денежного �
 
 ```bash
 ssh palmshell "clickhouse-client --query \"SELECT count(), max(time) FROM transaq_trades\""
-ssh palmshell 'journalctl -u transaq-clickhouse-exporter -n 100 --no-pager | grep -E "TRANSAQ backend|Subscribe|subscriptions|TRANSAQ"'
+ssh palmshell 'journalctl -u transaq-clickhouse-exporter -n 100 --no-pager | grep -E "TRANSAQ backend|Subscribe|subscriptions|TRANSAQ universe|TRANSAQ"'
+ssh palmshell 'systemctl status transaq-universe.timer --no-pager; systemctl list-timers transaq-universe.timer'
+ssh palmshell 'journalctl -u transaq-universe.service -n 100 --no-pager'
 ```
 
 Откат на прежний gRPC-бэкенд: `TRANSAQ_BACKEND=grpc` в

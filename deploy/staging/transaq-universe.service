@@ -1,0 +1,14 @@
+[Unit]
+Description=Refresh Transaq trade subscription universe from MOEX ISS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Environment=TZ=Europe/Moscow
+ExecStart=__TCE_UNIVERSE_BIN__ -write -out __TCE_UNIVERSE_FILE__
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

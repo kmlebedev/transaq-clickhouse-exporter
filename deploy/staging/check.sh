@@ -1,6 +1,6 @@
 #!/bin/bash
-# Состояние сбора на хосте: печатает в stderr счётчики и свежесть ленты, в stdout —
-# коды из transaq_securities (по одному на строку) для сверки с вселенной.
+# Состояние сбора на хосте: счётчики, свежесть, покрытие вселенной и миграции.
+# Значения секретов не печатаются.
 set -euo pipefail
 
 SECRETS="${TCE_SECRETS:-/etc/transaq-clickhouse-exporter.env}"
@@ -9,7 +9,12 @@ EXPORT_ENV="${TCE_EXPORT_ENV:-/etc/transaq-clickhouse-exporter.export.env}"
 [ -r "$SECRETS" ] || { echo "FAIL: нет $SECRETS" >&2; exit 1; }
 [ -r "$EXPORT_ENV" ] || { echo "FAIL: нет $EXPORT_ENV — сначала make deploy-staging-env" >&2; exit 1; }
 
-dsn=$(grep -E '^CLICKHOUSE_URL=' "$SECRETS" | head -1 | cut -d= -f2- | tr -d '"')
+env_value() {
+    [ -r "$1" ] || { echo ""; return; }
+    grep -E "^${2}=" "$1" | head -1 | cut -d= -f2- | tr -d '"' || true
+}
+
+dsn=$(env_value "$SECRETS" CLICKHOUSE_URL)
 user_part=${dsn#*://}
 ch_user=${user_part%%:*}
 rest=${user_part#*:}
@@ -23,11 +28,45 @@ securities=$(query "SELECT count() FROM transaq_securities FINAL")
 trades=$(query "SELECT count() FROM transaq_trades FINAL")
 last_trade=$(query "SELECT ifNull(toString(max(time)), '') FROM transaq_trades")
 last_minute=$(query "SELECT ifNull(toString(max(minute)), '') FROM transaq_net_flows" 2>/dev/null || true)
-codes=$(grep -E '^EXPORT_ALL_TRADES=' "$EXPORT_ENV" | head -1 | cut -d= -f2- | tr ',' '\n' | grep -c . || true)
+boards=$(env_value "$EXPORT_ENV" EXPORT_SEC_BOARDS)
+universe_file=$(env_value "$EXPORT_ENV" EXPORT_UNIVERSE_FILE)
+[ -n "$universe_file" ] || universe_file="/etc/transaq-clickhouse-exporter/universe-imoex-ofz.txt"
 
 echo "transaq_securities: $securities строк" >&2
 echo "transaq_trades: $trades строк, последняя сделка: ${last_trade:-нет}" >&2
 echo "transaq_net_flows: последняя минута: ${last_minute:-нет}" >&2
-echo "вселенная в EXPORT_ALL_TRADES: ${codes:-?} кодов" >&2
+echo "EXPORT_SEC_BOARDS: ${boards:-?}" >&2
 
-query "SELECT DISTINCT trimBoth(toString(seccode)) FROM transaq_securities FINAL ORDER BY 1"
+history_count=$(query "SELECT count() FROM transaq_securities_info_history" 2>/dev/null || true)
+history_loaded=$(query "SELECT ifNull(toString(max(loaded_at)), '') FROM transaq_securities_info_history" 2>/dev/null || true)
+if [ -n "$history_count" ]; then
+    echo "transaq_securities_info_history: $history_count строк, загружено: ${history_loaded:-нет}" >&2
+else
+    echo "transaq_securities_info_history: таблицы нет" >&2
+fi
+currency_filled=$(query "SELECT countIf(currency != '') FROM transaq_securities FINAL" 2>/dev/null || true)
+if [ -n "$currency_filled" ]; then
+    echo "transaq_securities.currency заполнено: $currency_filled строк" >&2
+fi
+
+echo "transaq_trades по доскам:" >&2
+query "SELECT board, count() AS trades, uniqExact(trimBoth(toString(sec_code))) AS codes, ifNull(toString(max(time)), '') AS last_trade FROM transaq_trades GROUP BY board ORDER BY board FORMAT TabSeparated" >&2 || true
+
+if [ ! -r "$universe_file" ]; then
+    echo "FAIL: нет файла вселенной $universe_file" >&2
+    exit 1
+fi
+universe_count=$(grep -vE '^[[:space:]]*($|#)' "$universe_file" | sed -E 's/[[:space:]]+//g' | sort -u | wc -l | tr -d ' ')
+universe_mtime=$(stat -c '%y' "$universe_file" 2>/dev/null || date)
+echo "universe-файл: $universe_file, кодов: $universe_count, mtime: $universe_mtime" >&2
+
+catalog=$(query "SELECT DISTINCT trimBoth(toString(seccode)) FROM transaq_securities FINAL ORDER BY 1")
+missing=$(comm -23 \
+    <(grep -vE '^[[:space:]]*($|#)' "$universe_file" | sed -E 's/[[:space:]]+//g' | sort -u) \
+    <(printf '%s\n' "$catalog" | sort -u) || true)
+if [ -n "$missing" ]; then
+    echo "FAIL: кодов вселенной нет в transaq_securities:" >&2
+    printf '%s\n' "$missing" >&2
+    exit 1
+fi
+echo "OK   все коды вселенной есть в transaq_securities" >&2
