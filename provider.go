@@ -3,12 +3,16 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"fmt"
 	"os"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	log "github.com/sirupsen/logrus"
 )
 
 // EnvTransaqBackend selects the market-data provider: native (default), grpc
@@ -176,12 +180,15 @@ func validCandleTime(value time.Time) bool {
 }
 
 // QuoteLevel is one order-book level; Buy/Sell keep the -1 deletion marker.
+// YieldValid distinguishes an absent wire yield (NULL in the raw table) from a
+// present zero yield.
 type QuoteLevel struct {
-	Price  float64
-	Source string
-	Yield  int
-	Buy    int64
-	Sell   int64
+	Price      float64
+	Source     string
+	Yield      int
+	YieldValid bool
+	Buy        int64
+	Sell       int64
 }
 
 // Event is one normalized market-data event. The interface is closed: only
@@ -263,11 +270,16 @@ type SecInfoUpdateEvent struct {
 func (SecInfoUpdateEvent) isEvent() {}
 
 // StatusEvent reports a source state change (TRANSAQ server_status or the
-// equivalent of another provider).
+// equivalent of another provider). SessionID identifies the connection whose
+// state changed: on Recover it is the old session whose books must be gap-marked
+// and retired, while the following Connected event carries the new session id.
 type StatusEvent struct {
-	Connected bool
-	Recover   bool
-	Err       string
+	Connected  bool
+	Recover    bool
+	Err        string
+	SessionID  string
+	ObservedAt time.Time
+	RecvTS     time.Time
 }
 
 func (StatusEvent) isEvent() {}
@@ -397,10 +409,35 @@ func mustSessionID() string {
 	return id
 }
 
+var sessionFallbackCounter atomic.Uint64
+
+// rotateSessionID returns a fresh UUID v4 for a connection that actually
+// reconnected. A session id must never be reused across a reconnect; if the
+// system RNG fails the fallback is still unique per rotation and keeps the v4
+// bit layout, while the failure is logged.
+func rotateSessionID(previous string) string {
+	id, err := newSessionID()
+	if err == nil {
+		return id
+	}
+	log.Errorf("generate session id: %v; using fallback", err)
+	counter := sessionFallbackCounter.Add(1)
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d:%d", previous, time.Now().UnixNano(), counter)))
+	var b [16]byte
+	copy(b[:], sum[:16])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func observationTimes(at time.Time) (time.Time, time.Time) {
+	recv := at.UTC().Truncate(time.Microsecond)
+	return recv.Truncate(time.Millisecond), recv
+}
+
 // quoteMeta truncates one observed instant to the order-book column precision:
 // observed_at UTC ms and recv_ts UTC us.
 func quoteMeta(sessionID string, seq uint64, at time.Time) (string, uint64, time.Time, time.Time) {
-	recv := at.UTC().Truncate(time.Microsecond)
-	observed := recv.Truncate(time.Millisecond)
+	observed, recv := observationTimes(at)
 	return sessionID, seq, observed, recv
 }

@@ -59,13 +59,28 @@ func openClickHouse(openCtx context.Context) (driver.Conn, error) {
 		return nil, fmt.Errorf("connect to ClickHouse after 10 attempts: %w", pingErr)
 	}
 
-	for _, ddl := range []string{candlesDDL, securitiesDDL, securitiesInfoDDL, securitiesInfoHistoryDDL, tradesDDL, quotesDDL, securitiesCurrencyAlter} {
+	for _, ddl := range clickhouseSchemaDDLs {
 		if err := conn.Exec(openCtx, ddl); err != nil {
 			_ = conn.Close()
 			return nil, fmt.Errorf("initialize ClickHouse schema: %w", err)
 		}
 	}
 	return conn, nil
+}
+
+// clickhouseSchemaDDLs keeps the legacy tables and the orderbook raw L2 tables
+// together: the exporter verifies/creates both orderbook tables even when
+// EXPORT_ORDERBOOK_CODES is empty and the L2 subscription is disabled.
+var clickhouseSchemaDDLs = []string{
+	candlesDDL,
+	securitiesDDL,
+	securitiesInfoDDL,
+	securitiesInfoHistoryDDL,
+	tradesDDL,
+	quotesDDL,
+	securitiesCurrencyAlter,
+	orderbookEventsDDL,
+	orderbookSnapshotsDDL,
 }
 
 func waitForClickHouseRetry(waitCtx context.Context, delay time.Duration) error {

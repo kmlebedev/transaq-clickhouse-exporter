@@ -195,7 +195,9 @@ func TestEventDispatcherHandleTrade(t *testing.T) {
 	}
 	dispatcher.Handle(StatusEvent{Connected: true})
 	dispatcher.Handle(UnknownEvent{Tag: 0x99, Offset: 1})
-	dispatcher.Close()
+	if err := dispatcher.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	if recorder.query != ChTradesInsertQuery || recorder.batch == nil || len(recorder.batch.rows) != 1 {
 		t.Fatalf("trades batch = %+v", recorder.batch)

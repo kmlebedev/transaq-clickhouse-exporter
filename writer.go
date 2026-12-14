@@ -160,9 +160,13 @@ type eventDispatcher struct {
 	quotations chan QuotationEvent
 	candles    chan CandlesEvent
 	positions  *positionSubscriber
+	orderbook  *orderbookWriter
 	// catalogAdded handles CatalogAddedEvent in the session goroutine; an
 	// error ends the session so the supervisor reopens it.
 	catalogAdded func([]Security) error
+
+	fatalMu          sync.Mutex
+	onOrderbookFatal func(error)
 }
 
 func newEventDispatcher(parent context.Context, cfg exportConfig, sub Subscriber, subscribed []Symbol) *eventDispatcher {
@@ -180,6 +184,24 @@ func newEventDispatcher(parent context.Context, cfg exportConfig, sub Subscriber
 		quotations: make(chan QuotationEvent, dispatcherBuffer),
 		candles:    make(chan CandlesEvent, dispatcherBuffer),
 	}
+	settings := orderbookSettingsFromEnv()
+	opts := orderbookWriterOptions{
+		BatchSize:     settings.BatchSize,
+		FlushEvery:    settings.FlushEvery,
+		SnapshotEvery: settings.SnapshotEvery,
+		Symbols:       cfg.OrderbookSymbols,
+		OnFatal:       dispatcher.handleOrderbookFatal,
+	}
+	if sub != nil {
+		subscriber := sub
+		opts.Resubscribe = func(ctx context.Context, symbols []Symbol) error {
+			if len(symbols) == 0 {
+				return nil
+			}
+			return subscriber.Subscribe(ctx, Subscription{Quotes: symbols})
+		}
+	}
+	dispatcher.orderbook = newOrderbookWriter(opts)
 	startQueuedWorker(ctx, &dispatcher.wg, "quotes", dispatcher.quotes, func(ctx context.Context, event QuotesEvent) error {
 		return insertQuoteRows(ctx, quoteRowsFromEvent(event))
 	})
@@ -196,12 +218,51 @@ func newEventDispatcher(parent context.Context, cfg exportConfig, sub Subscriber
 	return dispatcher
 }
 
+func (d *eventDispatcher) handleOrderbookFatal(err error) {
+	d.fatalMu.Lock()
+	handler := d.onOrderbookFatal
+	d.fatalMu.Unlock()
+	if handler != nil {
+		handler(err)
+	}
+}
+
+func (d *eventDispatcher) SetOrderbookFatalHandler(handler func(error)) {
+	d.fatalMu.Lock()
+	d.onOrderbookFatal = handler
+	d.fatalMu.Unlock()
+}
+
+func (d *eventDispatcher) SetOrderbookSymbols(symbols []Symbol) {
+	if d.orderbook != nil {
+		d.orderbook.SetSymbols(symbols)
+	}
+}
+
+func (d *eventDispatcher) OrderbookSessionFailed(reason string) {
+	if d.orderbook != nil {
+		d.orderbook.SessionFailed(reason)
+	}
+}
+
+func (d *eventDispatcher) OrderbookErr() error {
+	if d.orderbook == nil {
+		return nil
+	}
+	return d.orderbook.Err()
+}
+
 func (d *eventDispatcher) Handle(event Event) error {
 	switch event := event.(type) {
 	case TradeEvent:
 		d.trades.Write(event)
 	case QuotesEvent:
 		d.sendQuotes(event)
+		if d.orderbook != nil {
+			if err := d.orderbook.Push(event); err != nil {
+				return err
+			}
+		}
 	case QuotationEvent:
 		d.sendQuotations(event)
 	case CandlesEvent:
@@ -218,6 +279,11 @@ func (d *eventDispatcher) Handle(event Event) error {
 		log.Debugf("secInfoUpd %s", event.Symbol)
 	case StatusEvent:
 		logStatusEvent(event)
+		if d.orderbook != nil {
+			if err := d.orderbook.Push(event); err != nil {
+				return err
+			}
+		}
 	case UnknownEvent:
 		log.Warnf("TRANSAQ unknown record tag %#02x at offset %d", event.Tag, event.Offset)
 	default:
@@ -256,7 +322,7 @@ func (d *eventDispatcher) WriteCandles(secCode string, period int, items []Candl
 	d.sendCandles(CandlesEvent{SecCode: secCode, Period: period, Items: items})
 }
 
-func (d *eventDispatcher) Close() {
+func (d *eventDispatcher) Close() error {
 	d.cancel()
 	if d.positions != nil {
 		d.positions.Close()
@@ -264,6 +330,10 @@ func (d *eventDispatcher) Close() {
 	d.wg.Wait()
 	d.trades.Close()
 	d.trades.latency.FlushAll()
+	if d.orderbook != nil {
+		return d.orderbook.Close()
+	}
+	return nil
 }
 
 func logStatusEvent(event StatusEvent) {

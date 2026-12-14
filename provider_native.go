@@ -343,6 +343,11 @@ func (s *nativeSession) Run(ctx context.Context, handler func(Event) error) erro
 	return err
 }
 
+func (s *nativeSession) rotateSession() {
+	s.sessionID = rotateSessionID(s.sessionID)
+	s.seq.Store(0)
+}
+
 func (s *nativeSession) Close() error {
 	s.closeOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), nativeCloseTimeout)
@@ -435,15 +440,18 @@ func (s *nativeSession) normalize(event model.Event) (Event, bool) {
 		levels := make([]QuoteLevel, 0, len(event.Levels))
 		for _, level := range event.Levels {
 			yield := 0
+			yieldValid := false
 			if level.Yield != nil {
 				yield = *level.Yield
+				yieldValid = true
 			}
 			levels = append(levels, QuoteLevel{
-				Price:  level.Price.Float64(),
-				Source: level.Source,
-				Yield:  yield,
-				Buy:    level.Buy,
-				Sell:   level.Sell,
+				Price:      level.Price.Float64(),
+				Source:     level.Source,
+				Yield:      yield,
+				YieldValid: yieldValid,
+				Buy:        level.Buy,
+				Sell:       level.Sell,
 			})
 		}
 		now := time.Now().UTC()
@@ -497,7 +505,21 @@ func (s *nativeSession) normalize(event model.Event) (Event, bool) {
 		}
 		return SecInfoUpdateEvent{Symbol: symbol}, true
 	case model.ServerStatus:
-		return StatusEvent{Connected: event.Connected, Recover: event.Recover, Err: event.Err}, true
+		observed, recv := observationTimes(time.Now())
+		status := StatusEvent{
+			Connected:  event.Connected,
+			Recover:    event.Recover,
+			Err:        event.Err,
+			SessionID:  s.sessionID,
+			ObservedAt: observed,
+			RecvTS:     recv,
+		}
+		if event.Recover || event.Err != "" || !event.Connected {
+			// A recover/reconnect starts a new connection epoch: the old
+			// session_id is retired and the callback sequence starts at 1.
+			s.rotateSession()
+		}
+		return status, true
 	case model.UnknownRecord:
 		return UnknownEvent{Tag: event.Tag, Offset: event.Offset}, true
 	default:

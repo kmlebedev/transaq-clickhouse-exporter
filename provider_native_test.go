@@ -615,3 +615,119 @@ func TestNativeSessionNormalizeUnknownQuotesDropped(t *testing.T) {
 		t.Fatalf("unknown quotes emitted %#v, want dropped", event)
 	}
 }
+
+func TestNativeSessionQuotesYieldPresence(t *testing.T) {
+	fake := &fakeNativeClient{catalog: testBondNativeCatalog()}
+	session, err := newNativeSession(fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := 0
+	fake.runEvents = []model.Event{&model.Quotes{
+		SecID: 10, Board: "TQCB", Symbol: model.Symbol{Board: "TQCB", SecCode: "TQCB1"},
+		Levels: []model.Quote{
+			{Price: model.Decimal{Units: 10000, Scale: 4}, Buy: 5},
+			{Price: model.Decimal{Units: 10010, Scale: 4}, Yield: &zero, Sell: 7},
+		},
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var got QuotesEvent
+	done := make(chan error, 1)
+	go func() {
+		done <- session.Run(ctx, func(event Event) error {
+			if quotes, ok := event.(QuotesEvent); ok {
+				got = quotes
+				cancel()
+			}
+			return nil
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not finish")
+	}
+	if len(got.Levels) != 2 {
+		t.Fatalf("levels = %+v", got.Levels)
+	}
+	if got.Levels[0].YieldValid || got.Levels[0].Yield != 0 {
+		t.Fatalf("absent yield must keep YieldValid=false: %+v", got.Levels[0])
+	}
+	if !got.Levels[1].YieldValid || got.Levels[1].Yield != 0 {
+		t.Fatalf("present zero yield must keep YieldValid=true: %+v", got.Levels[1])
+	}
+}
+
+func TestNativeSessionRecoverRotatesSessionAndResetsSeq(t *testing.T) {
+	fake := &fakeNativeClient{catalog: testBondNativeCatalog()}
+	session, err := newNativeSession(fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldID := session.sessionID
+	makeQuotes := func(units int64) *model.Quotes {
+		return &model.Quotes{
+			SecID: 10, Board: "TQCB", Symbol: model.Symbol{Board: "TQCB", SecCode: "TQCB1"},
+			Levels: []model.Quote{{Price: model.Decimal{Units: units, Scale: 4}, Buy: 1}},
+		}
+	}
+	fake.runEvents = []model.Event{
+		makeQuotes(10000),
+		model.ServerStatus{Connected: true, Recover: true},
+		model.ServerStatus{Connected: true},
+		makeQuotes(10010),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var events []Event
+	done := make(chan error, 1)
+	go func() {
+		done <- session.Run(ctx, func(event Event) error {
+			events = append(events, event)
+			if len(events) == 4 {
+				cancel()
+			}
+			return nil
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not finish")
+	}
+	if len(events) != 4 {
+		t.Fatalf("events = %d, want 4: %+v", len(events), events)
+	}
+	first, ok := events[0].(QuotesEvent)
+	if !ok || first.SessionID != oldID || first.Seq != 1 {
+		t.Fatalf("first quotes = %+v, want old session seq 1", events[0])
+	}
+	recoverEvent, ok := events[1].(StatusEvent)
+	if !ok || !recoverEvent.Recover || recoverEvent.SessionID != oldID {
+		t.Fatalf("recover status = %+v, want old session id", events[1])
+	}
+	if recoverEvent.ObservedAt.Location() != time.UTC || recoverEvent.RecvTS.Location() != time.UTC ||
+		recoverEvent.ObservedAt.Nanosecond()%int(time.Millisecond) != 0 ||
+		recoverEvent.RecvTS.Nanosecond()%int(time.Microsecond) != 0 {
+		t.Fatalf("recover status timestamps = %v / %v", recoverEvent.ObservedAt, recoverEvent.RecvTS)
+	}
+	connected, ok := events[2].(StatusEvent)
+	if !ok || !connected.Connected || connected.Recover || connected.SessionID == oldID ||
+		!validUUID4(connected.SessionID) {
+		t.Fatalf("connected status = %+v, want new UUID session id", events[2])
+	}
+	second, ok := events[3].(QuotesEvent)
+	if !ok || second.SessionID != connected.SessionID || second.SessionID == oldID || second.Seq != 1 {
+		t.Fatalf("second quotes = %+v, want new session seq 1", events[3])
+	}
+	if session.sessionID != connected.SessionID {
+		t.Fatalf("session id = %q, want %q", session.sessionID, connected.SessionID)
+	}
+}

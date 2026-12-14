@@ -292,18 +292,43 @@ func (s *grpcSession) handleStatus(status commands.ServerStatus) bool {
 	switch status.Connected {
 	case "true":
 		s.captureCandleKinds()
-		s.events.Push(StatusEvent{Connected: true, Recover: status.Recover == "true"})
+		observed, recv := observationTimes(time.Now())
+		event := StatusEvent{
+			Connected:  true,
+			Recover:    status.Recover == "true",
+			SessionID:  s.sessionID,
+			ObservedAt: observed,
+			RecvTS:     recv,
+		}
+		if event.Recover {
+			// The recover status ends the old session epoch; later events use
+			// the rotated session_id and a reset sequence.
+			s.rotateSession()
+		}
+		s.events.Push(event)
 		s.signalReady(nil)
 		return true
 	case "false", "error":
 		err := fmt.Errorf("TRANSAQ terminal is not connected: %+v", status)
-		s.events.Push(StatusEvent{Connected: false, Err: err.Error()})
+		observed, recv := observationTimes(time.Now())
+		s.events.Push(StatusEvent{
+			Connected:  false,
+			Err:        err.Error(),
+			SessionID:  s.sessionID,
+			ObservedAt: observed,
+			RecvTS:     recv,
+		})
 		s.setTerminal(err)
 		return false
 	default:
 		log.Infof("Status %+v", status)
 		return true
 	}
+}
+
+func (s *grpcSession) rotateSession() {
+	s.sessionID = rotateSessionID(s.sessionID)
+	s.seq.Store(0)
 }
 
 func (s *grpcSession) captureCandleKinds() {
@@ -347,11 +372,15 @@ func (s *grpcSession) pushQuotes(quotes commands.Quotes) {
 	levels := make([]QuoteLevel, 0, len(quotes.Items))
 	for _, quote := range quotes.Items {
 		levels = append(levels, QuoteLevel{
-			Price:  quote.Price,
-			Source: quote.Source,
-			Yield:  quote.Yield,
-			Buy:    int64(quote.Buy),
-			Sell:   int64(quote.Sell),
+			Price: quote.Price,
+			// The legacy XML callback has no presence bit for <yield>; the
+			// DLL emits the element even for zero yields, so it is treated as
+			// present (native preserves nil as absent/NULL).
+			YieldValid: true,
+			Source:     quote.Source,
+			Yield:      quote.Yield,
+			Buy:        int64(quote.Buy),
+			Sell:       int64(quote.Sell),
 		})
 	}
 	if len(levels) == 0 {

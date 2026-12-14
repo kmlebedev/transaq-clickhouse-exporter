@@ -605,3 +605,105 @@ func TestGRPCSessionSubscribeQuoteBatchFailureLogsLimit(t *testing.T) {
 		t.Fatal("batch failure log with limit 500 not found")
 	}
 }
+
+func TestGRPCSessionQuotesYieldPresence(t *testing.T) {
+	session := newGRPCSession(newTestTCClient(newFakeConnectServiceClient()))
+	session.pushQuotes(commands.Quotes{Items: []commands.Quote{
+		{SecId: 1, Board: "TQCB", SecCode: "BOND1", Price: 100, Yield: 0, Source: "MMBR", Buy: 5},
+		{SecId: 1, Board: "TQCB", SecCode: "BOND1", Price: 101, Yield: 350, Sell: 7},
+	}})
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	event, ok := session.events.Pop(ctx)
+	if !ok {
+		t.Fatal("quotes event missing")
+	}
+	quotes, ok := event.(QuotesEvent)
+	if !ok {
+		t.Fatalf("event = %T", event)
+	}
+	if len(quotes.Levels) != 2 {
+		t.Fatalf("levels = %+v", quotes.Levels)
+	}
+	if !quotes.Levels[0].YieldValid || quotes.Levels[0].Yield != 0 {
+		t.Fatalf("gRPC zero yield presence = %+v", quotes.Levels[0])
+	}
+	if !quotes.Levels[1].YieldValid || quotes.Levels[1].Yield != 350 || quotes.Levels[1].Source != "" {
+		t.Fatalf("gRPC yield = %+v", quotes.Levels[1])
+	}
+}
+
+func TestGRPCSessionRecoverRotatesSessionAndResetsSeq(t *testing.T) {
+	client := readyGRPCClient(newFakeConnectServiceClient())
+	provider := newGRPCTestProvider(t, client)
+	session, err := provider.Open(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcSession := session.(*grpcSession)
+	oldID := grpcSession.sessionID
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	events := make(chan Event, 64)
+	go func() {
+		_ = session.Run(ctx, func(event Event) error {
+			events <- event
+			return nil
+		})
+	}()
+	sendQuotes := func(price float64) {
+		client.QuotesChan <- commands.Quotes{Items: []commands.Quote{{
+			SecId: 1, Board: "TQBR", SecCode: "SBER", Price: price, Buy: 1,
+		}}}
+	}
+	waitQuotes := func() QuotesEvent {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case event := <-events:
+				if quotes, ok := event.(QuotesEvent); ok {
+					return quotes
+				}
+			case <-deadline:
+				t.Fatal("quotes event timeout")
+			}
+		}
+	}
+	waitStatus := func(recover bool) StatusEvent {
+		t.Helper()
+		deadline := time.After(2 * time.Second)
+		for {
+			select {
+			case event := <-events:
+				if status, ok := event.(StatusEvent); ok && status.Recover == recover && status.Connected {
+					return status
+				}
+			case <-deadline:
+				t.Fatalf("status recover=%v timeout", recover)
+			}
+		}
+	}
+	sendQuotes(100)
+	first := waitQuotes()
+	if first.SessionID != oldID || first.Seq != 1 {
+		t.Fatalf("first quotes = %+v, want old session seq 1", first)
+	}
+	client.ServerStatusChan <- commands.ServerStatus{Connected: "true", Recover: "true"}
+	recoverStatus := waitStatus(true)
+	if recoverStatus.SessionID != oldID {
+		t.Fatalf("recover status session = %q, want old %q", recoverStatus.SessionID, oldID)
+	}
+	client.ServerStatusChan <- commands.ServerStatus{Connected: "true"}
+	connected := waitStatus(false)
+	if connected.SessionID == oldID || !validUUID4(connected.SessionID) {
+		t.Fatalf("connected session = %q, want new UUID", connected.SessionID)
+	}
+	sendQuotes(101)
+	second := waitQuotes()
+	if second.SessionID != connected.SessionID || second.SessionID == oldID || second.Seq != 1 {
+		t.Fatalf("second quotes = %+v, want new session seq 1", second)
+	}
+	cancel()
+	_ = session.Close()
+}

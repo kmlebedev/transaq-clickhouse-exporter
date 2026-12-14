@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -259,8 +260,10 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 		}))
 	}
 	var dailyTrigger chan struct{}
-	dispatcher := newEventDispatcher(ctx, cfg, subscriber, plan.Subscription().AllTrades)
-	defer dispatcher.Close()
+	runCtx, cancelRun := context.WithCancel(ctx)
+	dispatcher := newEventDispatcher(runCtx, cfg, subscriber, plan.Subscription().AllTrades)
+	dispatcher.SetOrderbookSymbols(plan.Subscription().Quotes)
+	dispatcher.SetOrderbookFatalHandler(func(error) { cancelRun() })
 	subscribedIDs := newSecIDSet(plan.subscribedSecIDs())
 	if hasCatalog {
 		dispatcher.catalogAdded = func(added []Security) error {
@@ -334,9 +337,28 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 
 	stopCatalogLog := startCatalogLogger(ctx, catalogSource, hasCatalog, subscribedIDs, cfg)
 	defer stopCatalogLog()
-	runErr := session.Run(ctx, dispatcher.Handle)
+	runErr := session.Run(runCtx, dispatcher.Handle)
+	cancelRun()
 	cancelHistory()
 	historyWG.Wait()
+	if obErr := dispatcher.OrderbookErr(); obErr != nil && ctx.Err() == nil {
+		if runErr == nil || errors.Is(runErr, context.Canceled) {
+			runErr = obErr
+		} else if !errors.Is(runErr, obErr) {
+			runErr = errors.Join(runErr, obErr)
+		}
+	}
+	if runErr != nil && ctx.Err() == nil && dispatcher.OrderbookErr() == nil {
+		dispatcher.OrderbookSessionFailed(OrderbookReasonSessionError)
+	}
+	closeErr := dispatcher.Close()
+	if closeErr != nil && ctx.Err() == nil {
+		if runErr == nil || errors.Is(runErr, context.Canceled) {
+			runErr = closeErr
+		} else if !errors.Is(closeErr, runErr) {
+			runErr = errors.Join(runErr, closeErr)
+		}
+	}
 	return runErr
 }
 

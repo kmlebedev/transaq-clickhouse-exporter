@@ -131,6 +131,49 @@ const (
     ) ENGINE = ReplacingMergeTree()
 	ORDER BY (sec_code, board, price, source)
     `
+
+	orderbookEventsDDL = `CREATE TABLE IF NOT EXISTS transaq_orderbook_events (
+		schema_version UInt8,
+		observed_at DateTime64(3,'UTC'),
+		recv_ts DateTime64(6,'UTC'),
+		ingested_at DateTime64(6,'UTC'),
+		session_id UUID,
+		seq UInt64,
+		board LowCardinality(String),
+		sec_code LowCardinality(String),
+		secid UInt16,
+		kind Enum8('snapshot'=1,'delta'=2,'gap'=3),
+		side Enum8('none'=0,'bid'=1,'ask'=2),
+		price Float64,
+		qty Int64,
+		source LowCardinality(String),
+		yield Nullable(Int32),
+		reason LowCardinality(String)
+	) ENGINE = ReplacingMergeTree(ingested_at)
+	PARTITION BY toYYYYMMDD(observed_at)
+	ORDER BY (board, sec_code, observed_at, session_id, seq, side, price)
+	TTL observed_at + INTERVAL 90 DAY`
+
+	orderbookSnapshotsDDL = `CREATE TABLE IF NOT EXISTS transaq_orderbook_snapshots (
+		schema_version UInt8,
+		observed_at DateTime64(3,'UTC'),
+		recv_ts DateTime64(6,'UTC'),
+		ingested_at DateTime64(6,'UTC'),
+		session_id UUID,
+		board LowCardinality(String),
+		sec_code LowCardinality(String),
+		secid UInt16,
+		source_seq UInt64,
+		bid_px Array(Float64) CODEC(ZSTD(3)),
+		bid_qty Array(Int64) CODEC(ZSTD(3)),
+		ask_px Array(Float64) CODEC(ZSTD(3)),
+		ask_qty Array(Int64) CODEC(ZSTD(3)),
+		quality LowCardinality(String),
+		reason LowCardinality(String)
+	) ENGINE = ReplacingMergeTree(ingested_at)
+	PARTITION BY toYYYYMMDD(observed_at)
+	ORDER BY (board, sec_code, observed_at, session_id, source_seq)
+	TTL observed_at + INTERVAL 400 DAY`
 )
 
 // Биржевое время Transaq: метки сделок приходят в московском времени без зоны.
