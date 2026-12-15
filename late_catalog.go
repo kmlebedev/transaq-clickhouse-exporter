@@ -48,12 +48,12 @@ func (s *secIDSet) snapshot() map[int]struct{} {
 // longer freezes the feed on the first section (ofz-market/1.8).
 func subscribeLateCatalog(ctx context.Context, session Session, cfg exportConfig, kinds []CandleKind,
 	added []Security, subscribed *secIDSet) (exportPlan, error) {
-	plan := buildExportPlan(Catalog{Securities: added, CandleKinds: kinds}, cfg)
+	plan := buildExportPlanQuiet(Catalog{Securities: added, CandleKinds: kinds}, cfg)
 	if err := insertSecurities(ctx, plan.Securities); err != nil {
 		return plan, fmt.Errorf("insert late securities: %w", err)
 	}
 	subscriber, canSubscribe := session.(Subscriber)
-	if canSubscribe && (len(plan.AllTrades) > 0 || len(plan.Quotations) > 0) {
+	if canSubscribe && (len(plan.AllTrades) > 0 || len(plan.Quotations) > 0 || len(plan.Quotes) > 0) {
 		if err := subscriber.Subscribe(ctx, plan.Subscription()); err != nil {
 			return plan, fmt.Errorf("subscribe late catalog: %w", err)
 		}
@@ -77,7 +77,7 @@ func subscribeLateCatalog(ctx context.Context, session Session, cfg exportConfig
 	if len(plan.History) > 0 {
 		log.Debugf("late catalog: %d history requests skipped", len(plan.History))
 	}
-	log.Infof("TRANSAQ catalog grew by %d securities: subscribe trades %d, quotations %d, sec_info %d",
-		len(added), len(plan.AllTrades), len(plan.Quotations), secInfo)
+	log.Infof("TRANSAQ catalog grew by %d securities: subscribe trades %d, quotations %d, quotes %d, sec_info %d",
+		len(added), len(plan.AllTrades), len(plan.Quotations), len(plan.Quotes), secInfo)
 	return plan, nil
 }

@@ -191,3 +191,59 @@ func TestRunExporterSessionLateCatalogOutsideUniverse(t *testing.T) {
 		t.Fatalf("subscribe calls = %d, want 1", session.subscribedN)
 	}
 }
+
+func TestRunExporterSessionSubscribesLateCatalogOrderbook(t *testing.T) {
+	previousConnect := connect
+	connect = &recordingConn{}
+	defer func() { connect = previousConnect }()
+
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "ALL")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+
+	cfg, err := loadExportConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := &lateCatalogSession{
+		catalogSession: catalogSession{
+			catalog: Catalog{Securities: []Security{{
+				SecID: 10, Active: true, SecCode: "TQCB1", Board: "TQCB", SecType: "BOND",
+			}}},
+			subscribed: make(chan Subscription, 4),
+		},
+		late: []Security{
+			{SecID: 11, Active: true, SecCode: "TQCB2", Board: "TQCB", SecType: "BOND"},
+			{SecID: 12, Active: true, SecCode: "SBER", Board: "TQBR", SecType: "SHARE"},
+		},
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runExporterSession(ctx, session, cfg) }()
+
+	var subs []Subscription
+	for len(subs) < 2 {
+		select {
+		case sub := <-session.subscribed:
+			subs = append(subs, sub)
+		case <-time.After(time.Second):
+			cancel()
+			<-done
+			t.Fatalf("subscriptions = %d, want 2: %+v", len(subs), subs)
+		}
+	}
+	if len(subs[0].Quotes) != 1 || subs[0].Quotes[0] != (Symbol{Board: "TQCB", SecCode: "TQCB1"}) {
+		t.Fatalf("initial quotes = %+v", subs[0].Quotes)
+	}
+	if len(subs[1].Quotes) != 1 || subs[1].Quotes[0] != (Symbol{Board: "TQCB", SecCode: "TQCB2"}) {
+		t.Fatalf("late quotes = %+v", subs[1].Quotes)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

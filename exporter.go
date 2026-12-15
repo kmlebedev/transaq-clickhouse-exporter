@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -119,21 +121,25 @@ func (c reconnectConfig) normalized() reconnectConfig {
 
 // runExporter supervises the selected provider with a fixed configuration.
 func runExporter(ctx context.Context, provider Provider, cfg exportConfig, reconnect reconnectConfig) error {
-	return runExporterWithConfigLoader(ctx, provider, func() exportConfig { return cfg }, reconnect)
+	return runExporterWithConfigLoader(ctx, provider, func() (exportConfig, error) { return cfg, nil }, reconnect)
 }
 
 // runExporterWithConfigLoader supervises the selected provider: it reloads the
 // export configuration before every session, opens the session, runs the
 // export session on it and reopens the provider with an exponential backoff
 // after a failure. The retry delay resets after a stable session.
-func runExporterWithConfigLoader(ctx context.Context, provider Provider, load func() exportConfig, reconnect reconnectConfig) error {
+func runExporterWithConfigLoader(ctx context.Context, provider Provider, load func() (exportConfig, error), reconnect reconnectConfig) error {
 	reconnect = reconnect.normalized()
+	breaker := newOrderbookStormBreaker(orderbookStormSettingsFromEnv())
 	delay := reconnect.RetryMin
 	for {
 		if ctx.Err() != nil {
 			return nil
 		}
-		cfg := load()
+		cfg, err := load()
+		if err != nil {
+			return fmt.Errorf("load export config: %w", err)
+		}
 		session, err := provider.Open(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -148,7 +154,7 @@ func runExporterWithConfigLoader(ctx context.Context, provider Provider, load fu
 		}
 
 		started := time.Now()
-		err = runExporterSession(ctx, session, cfg)
+		err = runExporterSessionWithBreaker(ctx, session, cfg, breaker)
 		if closeErr := session.Close(); closeErr != nil {
 			log.Debugf("Close TRANSAQ %s session: %v", provider.Name(), closeErr)
 		}
@@ -157,6 +163,9 @@ func runExporterWithConfigLoader(ctx context.Context, provider Provider, load fu
 		}
 		if err == nil {
 			return nil
+		}
+		if errors.Is(err, errOrderbookResnapshotStorm) {
+			return err
 		}
 		if time.Since(started) >= reconnect.SessionStableAfter {
 			delay = reconnect.RetryMin
@@ -173,6 +182,10 @@ func runExporterWithConfigLoader(ctx context.Context, provider Provider, load fu
 // ClickHouse writers. Optional provider capabilities are used when present, so a
 // pure queue consumer (NATS) can omit the catalog, subscription and history.
 func runExporterSession(ctx context.Context, session Session, cfg exportConfig) error {
+	return runExporterSessionWithBreaker(ctx, session, cfg, newOrderbookStormBreaker(orderbookStormSettingsFromEnv()))
+}
+
+func runExporterSessionWithBreaker(ctx context.Context, session Session, cfg exportConfig, breaker *orderbookStormBreaker) error {
 	var (
 		plan          exportPlan
 		catalogSource CatalogSource
@@ -186,7 +199,23 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 		hasCatalog = true
 		catalogSize = len(catalog.Securities)
 		index = newCatalogIndex(catalog)
+		var allBoards []string
+		if cfg.OrderbookAll {
+			boards, err := validateOrderbookAllBoards(cfg.Boards)
+			if err != nil {
+				return err
+			}
+			allBoards = boards
+			cfg.Boards = boards
+		}
 		plan = buildExportPlan(catalog, cfg)
+		if err := validateOrderbookPlan(cfg, plan, catalogSize); err != nil {
+			return err
+		}
+		if cfg.OrderbookAll {
+			log.Infof("TRANSAQ orderbook ALL resolved: boards=%s (%d) symbols=%d catalog=%d",
+				strings.Join(allBoards, ","), len(allBoards), len(plan.Quotes), catalogSize)
+		}
 		if err := insertSecurities(ctx, plan.Securities); err != nil {
 			return fmt.Errorf("insert securities: %w", err)
 		}
@@ -206,15 +235,15 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 		}
 	}
 	if hasCatalog && canSubscribe {
-		if err := checkSubscriptions(catalogSize, len(plan.AllTrades), len(plan.Quotations)); err != nil {
+		if err := checkSubscriptionFeeds(catalogSize, len(plan.AllTrades), len(plan.Quotations), len(plan.Quotes)); err != nil {
 			return err
 		}
-		if len(plan.AllTrades) > 0 || len(plan.Quotations) > 0 {
+		if len(plan.AllTrades) > 0 || len(plan.Quotations) > 0 || len(plan.Quotes) > 0 {
 			if err := subscriber.Subscribe(ctx, plan.Subscription()); err != nil {
 				return fmt.Errorf("subscribe: %w", err)
 			}
 			subscribed = true
-			log.Infof("Subscribe trades %d, quotations %d", len(plan.AllTrades), len(plan.Quotations))
+			log.Infof("Subscribe trades %d, quotations %d, quotes %d", len(plan.AllTrades), len(plan.Quotations), len(plan.Quotes))
 		}
 	} else if hasCatalog {
 		log.Debugf("provider %T does not support subscriptions; feeds are configured by the source", session)
@@ -253,8 +282,9 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 		}))
 	}
 	var dailyTrigger chan struct{}
-	dispatcher := newEventDispatcher(ctx, cfg, subscriber, plan.Subscription().AllTrades)
-	defer dispatcher.Close()
+	runCtx, cancelRun := context.WithCancel(ctx)
+	dispatcher := newEventDispatcherWithBreaker(runCtx, cfg, subscriber, plan.Subscription().AllTrades, breaker)
+	dispatcher.SetOrderbookFatalHandler(func(error) { cancelRun() })
 	subscribedIDs := newSecIDSet(plan.subscribedSecIDs())
 	if hasCatalog {
 		dispatcher.catalogAdded = func(added []Security) error {
@@ -328,9 +358,30 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 
 	stopCatalogLog := startCatalogLogger(ctx, catalogSource, hasCatalog, subscribedIDs, cfg)
 	defer stopCatalogLog()
-	runErr := session.Run(ctx, dispatcher.Handle)
+	runErr := session.Run(runCtx, dispatcher.Handle)
+	// Stop history producers and let them deliver their last candles while the
+	// dispatcher is still alive; only then cancel/close the dispatcher.
 	cancelHistory()
 	historyWG.Wait()
+	cancelRun()
+	if obErr := dispatcher.OrderbookErr(); obErr != nil && ctx.Err() == nil {
+		if runErr == nil || errors.Is(runErr, context.Canceled) {
+			runErr = obErr
+		} else if !errors.Is(runErr, obErr) {
+			runErr = errors.Join(runErr, obErr)
+		}
+	}
+	if runErr != nil && ctx.Err() == nil && dispatcher.OrderbookErr() == nil {
+		dispatcher.OrderbookSessionFailed(OrderbookReasonSessionError)
+	}
+	closeErr := dispatcher.Close()
+	if closeErr != nil && ctx.Err() == nil {
+		if runErr == nil || errors.Is(runErr, context.Canceled) {
+			runErr = closeErr
+		} else if !errors.Is(closeErr, runErr) {
+			runErr = errors.Join(runErr, closeErr)
+		}
+	}
 	return runErr
 }
 
@@ -440,7 +491,11 @@ func appendUniqueSecurity(items []Security, sec Security) []Security {
 // подписка пуста, сервер отвечает «Неверный формат команды», а сессия живёт
 // без сделок до ручного рестарта. Ошибка пересоздаёт сессию.
 func checkSubscriptions(catalog, trades, quotes int) error {
-	if trades == 0 && quotes == 0 {
+	return checkSubscriptionFeeds(catalog, trades, quotes, 0)
+}
+
+func checkSubscriptionFeeds(catalog, trades, quotations, quotes int) error {
+	if trades == 0 && quotations == 0 && quotes == 0 {
 		return fmt.Errorf("TRANSAQ catalog is not ready: none of %d securities match the export config", catalog)
 	}
 	return nil

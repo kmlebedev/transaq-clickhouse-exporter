@@ -195,7 +195,9 @@ func TestEventDispatcherHandleTrade(t *testing.T) {
 	}
 	dispatcher.Handle(StatusEvent{Connected: true})
 	dispatcher.Handle(UnknownEvent{Tag: 0x99, Offset: 1})
-	dispatcher.Close()
+	if err := dispatcher.Close(); err != nil {
+		t.Fatal(err)
+	}
 
 	if recorder.query != ChTradesInsertQuery || recorder.batch == nil || len(recorder.batch.rows) != 1 {
 		t.Fatalf("trades batch = %+v", recorder.batch)
@@ -233,5 +235,75 @@ func TestPositionSubscriberAddDeduplicates(t *testing.T) {
 	case got := <-sub.ch:
 		t.Fatalf("повторная подписка отправлена: %+v", got)
 	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestRowBatcherBatchesBySizeAndOnClose(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		batches [][]int
+	)
+	insert := func(_ context.Context, rows []int) error {
+		mu.Lock()
+		defer mu.Unlock()
+		batches = append(batches, append([]int(nil), rows...))
+		return nil
+	}
+	snapshot := func() [][]int {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([][]int(nil), batches...)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	batcher := newRowBatcher(ctx, "test", 4, time.Hour, insert, nil, nil)
+	batcher.Write(1, 2)
+	batcher.Write(3)
+	if got := snapshot(); len(got) != 0 {
+		t.Fatalf("partial batch inserted early: %v", got)
+	}
+	batcher.Write(4, 5)
+	deadline := time.Now().Add(time.Second)
+	for len(snapshot()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	batcher.Close()
+	got := snapshot()
+	if len(got) != 2 || len(got[0]) != 4 || got[0][3] != 4 || len(got[1]) != 1 || got[1][0] != 5 {
+		t.Fatalf("batches = %v, want [1 2 3 4] then [5]", got)
+	}
+	batcher.Write(6) // after Close: dropped, no panic
+}
+
+func TestEventDispatcherBatchesLegacyQuotes(t *testing.T) {
+	previousConnect := connect
+	recorder := &recordingConn{}
+	connect = recorder
+	defer func() { connect = previousConnect }()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dispatcher := newEventDispatcher(ctx, exportConfig{}, nil, nil)
+	for i := 0; i < 3; i++ {
+		if err := dispatcher.Handle(QuotesEvent{
+			SecID: 1, Board: "TQCB", SecCode: "BOND1",
+			Levels: []QuoteLevel{{Price: 100, Buy: 1}, {Price: 101, Sell: 2}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := dispatcher.Close(); err != nil {
+		t.Fatal(err)
+	}
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	var quoteBatches []*recordingBatch
+	for i, query := range recorder.queries {
+		if query == ChQuotesInsert {
+			quoteBatches = append(quoteBatches, recorder.batches[i])
+		}
+	}
+	if len(quoteBatches) != 1 || len(quoteBatches[0].rows) != 6 || !quoteBatches[0].sent {
+		t.Fatalf("legacy quotes must be one batch of 6 rows, got %d batches", len(quoteBatches))
 	}
 }

@@ -3,8 +3,13 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
+	"regexp"
+	"strings"
 	"testing"
 	"time"
+
+	logtest "github.com/sirupsen/logrus/hooks/test"
 
 	"github.com/kmlebedev/txmlconnector-native/native"
 	"github.com/kmlebedev/txmlconnector-native/native/model"
@@ -37,20 +42,26 @@ func testNativeCatalog() *records.Catalog {
 }
 
 type fakeNativeClient struct {
-	catalog    *records.Catalog
-	subscripts []native.Subscription
-	history    model.Candles
-	positions  []model.SecPosition
-	specReply  []byte
-	runErr     error
-	runEvents  []model.Event
-	stats      native.Stats
-	closed     bool
+	catalog         *records.Catalog
+	subscripts      []native.Subscription
+	subscribeCalls  int
+	subscribeFailAt int
+	history         model.Candles
+	positions       []model.SecPosition
+	specReply       []byte
+	runErr          error
+	runEvents       []model.Event
+	stats           native.Stats
+	closed          bool
 }
 
 func (f *fakeNativeClient) Catalog() *records.Catalog { return f.catalog }
 
 func (f *fakeNativeClient) Subscribe(_ context.Context, sub native.Subscription) error {
+	f.subscribeCalls++
+	if f.subscribeFailAt > 0 && f.subscribeCalls == f.subscribeFailAt {
+		return errors.New("broker subscription limit exceeded")
+	}
 	f.subscripts = append(f.subscripts, sub)
 	return nil
 }
@@ -383,5 +394,340 @@ func TestNativeSessionNormalizeSecuritiesAdded(t *testing.T) {
 	}
 	if catalog := session.Catalog(); len(catalog.Securities) != 2 {
 		t.Fatalf("repeat duplicated the catalog: %+v", catalog.Securities)
+	}
+}
+
+func testBondNativeCatalog() *records.Catalog {
+	startup := &model.Startup{
+		Boards: []model.Board{
+			{Num: 1, Code: "TQCB", Byte2: 2},
+			{Num: 2, Code: "TQOB", Byte2: 2},
+			{Num: 3, Code: "TQOY", Byte2: 2},
+		},
+		SecTypes:    []model.SecType{{ID: 0}},
+		CandleKinds: []model.CandleKind{{ID: 1, Period: 60, Name: "1 мин"}},
+	}
+	catalog := records.NewCatalog(startup)
+	add := func(secID uint16, board uint16, code string) {
+		catalog.AddSecurity(records.SecNew{
+			SecID: secID, Market: 1, Kind: 0, Class: 'E', SecCode: code, ShortName: code, Flags: 3,
+			Pits: []records.Pit{{Board: board, LotSize: 1, LotDivider: 1, MinStep: 1, Decimals: 2, Default: true, PointCost: 1}},
+		})
+	}
+	add(10, 1, "TQCB1")
+	add(20, 2, "TQOB1")
+	add(30, 3, "TQOY1")
+	return catalog
+}
+
+func validUUID4(value string) bool {
+	return regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`).MatchString(value)
+}
+
+func TestNativeSessionSubscribeQuotesBatches(t *testing.T) {
+	session, fake := newTestNativeSession(t)
+	symbols := make([]Symbol, 1001)
+	for i := range symbols {
+		symbols[i] = Symbol{Board: "TQCB", SecCode: fmt.Sprintf("B%04d", i)}
+	}
+	if err := session.Subscribe(context.Background(), Subscription{Quotes: symbols}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.subscripts) != 3 {
+		t.Fatalf("subscriptions = %d, want 3 batches of 500/500/1", len(fake.subscripts))
+	}
+	wantSizes := []int{500, 500, 1}
+	for i, sub := range fake.subscripts {
+		if len(sub.Quotes) != wantSizes[i] {
+			t.Fatalf("batch %d quotes = %d, want %d", i, len(sub.Quotes), wantSizes[i])
+		}
+		if len(sub.AllTrades) != 0 || len(sub.Quotations) != 0 {
+			t.Fatalf("batch %d mixed feeds: %+v", i, sub)
+		}
+	}
+}
+
+func TestNativeSessionSubscribeQuoteBatchFailureLogsLimit(t *testing.T) {
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+	session, fake := newTestNativeSession(t)
+	fake.subscribeFailAt = 2
+	symbols := make([]Symbol, 1001)
+	for i := range symbols {
+		symbols[i] = Symbol{Board: "TQCB", SecCode: fmt.Sprintf("B%04d", i)}
+	}
+	err := session.Subscribe(context.Background(), Subscription{Quotes: symbols})
+	if err == nil {
+		t.Fatal("want error for failed quotes batch")
+	}
+	for _, want := range []string{"quotes", "batch 2/3", "500"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error = %v, want %q", err, want)
+		}
+	}
+	if len(fake.subscripts) != 1 || fake.subscribeCalls != 2 {
+		t.Fatalf("subs=%d calls=%d, want stop after failed batch", len(fake.subscripts), fake.subscribeCalls)
+	}
+	found := false
+	for _, entry := range hook.AllEntries() {
+		if strings.Contains(entry.Message, "batch 2/3") && strings.Contains(entry.Message, "limit 500") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("batch failure log with limit 500 not found")
+	}
+}
+
+func TestNativeSessionQuotesIdentityMetadataAndOrder(t *testing.T) {
+	fake := &fakeNativeClient{catalog: testBondNativeCatalog()}
+	session, err := newNativeSession(fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	yield := 350
+	fake.runEvents = []model.Event{
+		&model.Quotes{
+			SecID: 10, Board: "TQCB", Symbol: model.Symbol{Board: "TQCB", SecCode: "TQCB1"},
+			Levels: []model.Quote{{
+				Price: model.Decimal{Units: 10050, Scale: 4}, Source: "MMBR", Yield: &yield, Buy: -1, Sell: 5,
+			}},
+		},
+		&model.Quotes{SecID: 999}, // unknown symbol with empty identity: dropped
+		&model.Quotes{
+			SecID: 20, Board: "TQOB", Symbol: model.Symbol{Board: "TQOB", SecCode: "TQOB1"},
+			Levels: []model.Quote{{Price: model.Decimal{Units: 10100, Scale: 4}, Buy: 2}},
+		},
+		// Late/duplicate catalog data must not change the identity resolved by secid.
+		&model.Quotes{
+			SecID: 10, Board: "TQBR", Symbol: model.Symbol{Board: "TQBR", SecCode: "WRONG"},
+			Levels: []model.Quote{{Price: model.Decimal{Units: 10200, Scale: 4}, Sell: 1}},
+		},
+	}
+	start := time.Now().UTC().Add(-time.Millisecond)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var got []QuotesEvent
+	done := make(chan error, 1)
+	go func() {
+		done <- session.Run(ctx, func(event Event) error {
+			quotes, ok := event.(QuotesEvent)
+			if !ok {
+				return nil
+			}
+			got = append(got, quotes)
+			if len(got) == 3 {
+				cancel()
+			}
+			return nil
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not finish")
+	}
+	end := time.Now().UTC().Add(time.Millisecond)
+	if len(got) != 3 {
+		t.Fatalf("quotes events = %d, want 3: %+v", len(got), got)
+	}
+	if !validUUID4(session.sessionID) || !validUUID4(got[0].SessionID) {
+		t.Fatalf("session_id = %q / %q, want UUID v4", session.sessionID, got[0].SessionID)
+	}
+	wantSymbols := []Symbol{{Board: "TQCB", SecCode: "TQCB1"}, {Board: "TQOB", SecCode: "TQOB1"}, {Board: "TQCB", SecCode: "TQCB1"}}
+	for i, event := range got {
+		if event.SessionID != session.sessionID {
+			t.Fatalf("event %d session_id = %q, want %q", i, event.SessionID, session.sessionID)
+		}
+		if event.Seq != uint64(i+1) {
+			t.Fatalf("event %d seq = %d, want %d", i, event.Seq, i+1)
+		}
+		if event.Board != wantSymbols[i].Board || event.SecCode != wantSymbols[i].SecCode {
+			t.Fatalf("event %d identity = %s:%s, want %s", i, event.Board, event.SecCode, wantSymbols[i])
+		}
+		if event.ObservedAt.Location() != time.UTC || event.RecvTS.Location() != time.UTC {
+			t.Fatalf("event %d timestamps not UTC: %v / %v", i, event.ObservedAt, event.RecvTS)
+		}
+		if event.ObservedAt.Nanosecond()%int(time.Millisecond) != 0 {
+			t.Fatalf("event %d observed_at not ms precision: %v", i, event.ObservedAt)
+		}
+		if event.RecvTS.Nanosecond()%int(time.Microsecond) != 0 {
+			t.Fatalf("event %d recv_ts not us precision: %v", i, event.RecvTS)
+		}
+		if event.ObservedAt.Before(start) || event.RecvTS.After(end) || event.ObservedAt.After(event.RecvTS) {
+			t.Fatalf("event %d timestamps out of order: observed=%v recv=%v", i, event.ObservedAt, event.RecvTS)
+		}
+	}
+	first := got[0].Levels
+	if len(first) != 1 || first[0].Price != 1.005 || first[0].Source != "MMBR" || first[0].Yield != 350 ||
+		first[0].Buy != -1 || first[0].Sell != 5 {
+		t.Fatalf("levels = %+v", first)
+	}
+
+	other, err := newNativeSession(fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other.sessionID == session.sessionID {
+		t.Fatal("session_id must be generated per connection")
+	}
+}
+
+func TestNativeSessionLateCatalogKeepsIdentity(t *testing.T) {
+	session, _ := newTestNativeSession(t)
+	event, ok := session.normalize(&model.Quotes{SecID: 1, Board: "TQBR", Symbol: model.Symbol{Board: "TQBR", SecCode: "SBER"}})
+	if !ok {
+		t.Fatal("initial quotes dropped")
+	}
+	initial := event.(QuotesEvent)
+
+	// Same secid with changed board/code: repeat/late catalog must not rewrite identity.
+	if added := session.addSecurities([]model.Security{{SecID: 1, Active: true, Board: "TQOB", SecCode: "OTHER"}}); len(added) != 0 {
+		t.Fatalf("repeat secid added: %+v", added)
+	}
+	event, ok = session.normalize(&model.Quotes{SecID: 1, Board: "TQOB", Symbol: model.Symbol{Board: "TQOB", SecCode: "OTHER"}})
+	if !ok {
+		t.Fatal("quotes after repeat catalog dropped")
+	}
+	if got := event.(QuotesEvent); got.Board != initial.Board || got.SecCode != initial.SecCode {
+		t.Fatalf("identity changed: %s:%s -> %s:%s", initial.Board, initial.SecCode, got.Board, got.SecCode)
+	}
+
+	// A new secid for the same board:sec_code keeps the same stable identity.
+	if added := session.addSecurities([]model.Security{{SecID: 2, Active: true, Board: "TQBR", SecCode: "SBER"}}); len(added) != 1 {
+		t.Fatalf("new secid not added: %+v", added)
+	}
+	event, ok = session.normalize(&model.Quotes{SecID: 2})
+	if !ok {
+		t.Fatal("quotes for late secid dropped")
+	}
+	if got := event.(QuotesEvent); got.Board != "TQBR" || got.SecCode != "SBER" {
+		t.Fatalf("late secid identity = %s:%s", got.Board, got.SecCode)
+	}
+}
+
+func TestNativeSessionNormalizeUnknownQuotesDropped(t *testing.T) {
+	session, _ := newTestNativeSession(t)
+	if event, ok := session.normalize(&model.Quotes{SecID: 999}); ok {
+		t.Fatalf("unknown quotes emitted %#v, want dropped", event)
+	}
+}
+
+func TestNativeSessionQuotesYieldPresence(t *testing.T) {
+	fake := &fakeNativeClient{catalog: testBondNativeCatalog()}
+	session, err := newNativeSession(fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zero := 0
+	fake.runEvents = []model.Event{&model.Quotes{
+		SecID: 10, Board: "TQCB", Symbol: model.Symbol{Board: "TQCB", SecCode: "TQCB1"},
+		Levels: []model.Quote{
+			{Price: model.Decimal{Units: 10000, Scale: 4}, Buy: 5},
+			{Price: model.Decimal{Units: 10010, Scale: 4}, Yield: &zero, Sell: 7},
+		},
+	}}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var got QuotesEvent
+	done := make(chan error, 1)
+	go func() {
+		done <- session.Run(ctx, func(event Event) error {
+			if quotes, ok := event.(QuotesEvent); ok {
+				got = quotes
+				cancel()
+			}
+			return nil
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not finish")
+	}
+	if len(got.Levels) != 2 {
+		t.Fatalf("levels = %+v", got.Levels)
+	}
+	if got.Levels[0].YieldValid || got.Levels[0].Yield != 0 {
+		t.Fatalf("absent yield must keep YieldValid=false: %+v", got.Levels[0])
+	}
+	if !got.Levels[1].YieldValid || got.Levels[1].Yield != 0 {
+		t.Fatalf("present zero yield must keep YieldValid=true: %+v", got.Levels[1])
+	}
+}
+
+func TestNativeSessionRecoverRotatesSessionAndResetsSeq(t *testing.T) {
+	fake := &fakeNativeClient{catalog: testBondNativeCatalog()}
+	session, err := newNativeSession(fake)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldID := session.sessionID
+	makeQuotes := func(units int64) *model.Quotes {
+		return &model.Quotes{
+			SecID: 10, Board: "TQCB", Symbol: model.Symbol{Board: "TQCB", SecCode: "TQCB1"},
+			Levels: []model.Quote{{Price: model.Decimal{Units: units, Scale: 4}, Buy: 1}},
+		}
+	}
+	fake.runEvents = []model.Event{
+		makeQuotes(10000),
+		model.ServerStatus{Connected: true, Recover: true},
+		model.ServerStatus{Connected: true},
+		makeQuotes(10010),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var events []Event
+	done := make(chan error, 1)
+	go func() {
+		done <- session.Run(ctx, func(event Event) error {
+			events = append(events, event)
+			if len(events) == 4 {
+				cancel()
+			}
+			return nil
+		})
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run did not finish")
+	}
+	if len(events) != 4 {
+		t.Fatalf("events = %d, want 4: %+v", len(events), events)
+	}
+	first, ok := events[0].(QuotesEvent)
+	if !ok || first.SessionID != oldID || first.Seq != 1 {
+		t.Fatalf("first quotes = %+v, want old session seq 1", events[0])
+	}
+	recoverEvent, ok := events[1].(StatusEvent)
+	if !ok || !recoverEvent.Recover || recoverEvent.SessionID != oldID {
+		t.Fatalf("recover status = %+v, want old session id", events[1])
+	}
+	if recoverEvent.ObservedAt.Location() != time.UTC || recoverEvent.RecvTS.Location() != time.UTC ||
+		recoverEvent.ObservedAt.Nanosecond()%int(time.Millisecond) != 0 ||
+		recoverEvent.RecvTS.Nanosecond()%int(time.Microsecond) != 0 {
+		t.Fatalf("recover status timestamps = %v / %v", recoverEvent.ObservedAt, recoverEvent.RecvTS)
+	}
+	connected, ok := events[2].(StatusEvent)
+	if !ok || !connected.Connected || connected.Recover || connected.SessionID == oldID ||
+		!validUUID4(connected.SessionID) {
+		t.Fatalf("connected status = %+v, want new UUID session id", events[2])
+	}
+	second, ok := events[3].(QuotesEvent)
+	if !ok || second.SessionID != connected.SessionID || second.SessionID == oldID || second.Seq != 1 {
+		t.Fatalf("second quotes = %+v, want new session seq 1", events[3])
+	}
+	if session.sessionID != connected.SessionID {
+		t.Fatalf("session id = %q, want %q", session.sessionID, connected.SessionID)
 	}
 }

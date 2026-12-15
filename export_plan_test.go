@@ -1,10 +1,14 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
+
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 func testCatalog() Catalog {
@@ -273,15 +277,484 @@ func TestConfigLoaderKeepsLastGoodConfig(t *testing.T) {
 	t.Setenv("EXPORT_UNIVERSE_FILE", path)
 	loader := newConfigLoader(loadExportConfig)
 
-	first := loader.Load()
+	first, err := loader.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if _, ok := first.AllTradesCodes["SBER"]; !ok {
 		t.Fatalf("first config = %+v", first.AllTradesCodes)
 	}
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	second := loader.Load()
+	second, err := loader.Load()
+	if err != nil {
+		t.Fatalf("reload failure must keep last-good config, got error: %v", err)
+	}
 	if _, ok := second.AllTradesCodes["SBER"]; !ok {
 		t.Fatalf("reload failure lost previous config: %+v", second.AllTradesCodes)
 	}
+}
+
+func orderbookTestCatalog() Catalog {
+	return Catalog{
+		Securities: []Security{
+			{SecID: 10, Active: true, SecCode: "TQCB1", Board: "TQCB", SecType: "BOND"},
+			{SecID: 11, Active: true, SecCode: "TQCB2", Board: "TQCB", SecType: "BOND"},
+			{SecID: 12, Active: false, SecCode: "TQCBINACTIVE", Board: "TQCB", SecType: "BOND"},
+			{SecID: 13, Active: true, SecCode: "TQOB1", Board: "TQOB", SecType: "BOND"},
+			{SecID: 14, Active: true, SecCode: "TQOY1", Board: "TQOY", SecType: "BOND"},
+			{SecID: 15, Active: true, SecCode: "SBER", Board: "TQBR", SecType: "SHARE"},
+			{SecID: 16, Active: true, SecCode: "MXZ6", Board: "FUT", SecType: "FUT"},
+			{SecID: 0, Active: true, SecCode: "NOSECID", Board: "TQCB", SecType: "BOND"},
+			{SecID: 17, Active: true, SecCode: "", Board: "TQCB", SecType: "BOND"},
+		},
+		CandleKinds: []CandleKind{{ID: 1, Period: 60, Name: "1 мин"}},
+	}
+}
+
+func quoteSymbols(plan exportPlan) []Symbol {
+	return symbolsOf(plan.Quotes)
+}
+
+func TestExportPlanOrderbookAllThreeBoards(t *testing.T) {
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "ALL")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+
+	cfg, err := loadExportConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := buildExportPlan(orderbookTestCatalog(), cfg)
+	want := []Symbol{
+		{Board: "TQCB", SecCode: "TQCB1"},
+		{Board: "TQCB", SecCode: "TQCB2"},
+		{Board: "TQOB", SecCode: "TQOB1"},
+		{Board: "TQOY", SecCode: "TQOY1"},
+	}
+	got := quoteSymbols(plan)
+	if len(got) != len(want) {
+		t.Fatalf("quotes = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("quotes[%d] = %+v, want %+v (all: %+v)", i, got[i], want[i], got)
+		}
+	}
+	if sub := plan.Subscription(); len(sub.Quotes) != len(want) {
+		t.Fatalf("subscription quotes = %+v", sub.Quotes)
+	}
+}
+
+func TestExportPlanOrderbookSelectedBoardSecCode(t *testing.T) {
+	t.Setenv("EXPORT_SEC_BOARDS", "TQBR,TQCB,TQOB,TQOY,FUT")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "TQOY:TQOY1, TQOB:TQOB1, TQCB:UNKNOWN, TQCB:TQCB1, TQCB:TQCB1")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+
+	cfg, err := loadExportConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := buildExportPlan(orderbookTestCatalog(), cfg)
+	got := quoteSymbols(plan)
+	want := []Symbol{
+		{Board: "TQCB", SecCode: "TQCB1"},
+		{Board: "TQOB", SecCode: "TQOB1"},
+		{Board: "TQOY", SecCode: "TQOY1"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("quotes = %+v, want %+v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("quotes[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	for _, symbol := range got {
+		if symbol.Board == "" || symbol.SecCode == "" {
+			t.Fatalf("empty identity in %+v", got)
+		}
+	}
+}
+
+func TestExportPlanQuotationsOnlyDoesNotEnableOrderbook(t *testing.T) {
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "ALL")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+
+	cfg, err := loadExportConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := buildExportPlan(orderbookTestCatalog(), cfg)
+	if len(plan.Quotations) == 0 {
+		t.Fatal("quotations-only config must still plan quotations")
+	}
+	if len(plan.Quotes) != 0 {
+		t.Fatalf("quotations-only config enabled L2: %+v", plan.Quotes)
+	}
+	if sub := plan.Subscription(); len(sub.Quotes) != 0 {
+		t.Fatalf("subscription quotes = %+v, want none", sub.Quotes)
+	}
+}
+
+func TestOrderbookConfigSourcesAndReload(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "orderbook.txt")
+	if err := os.WriteFile(path, []byte("# comment\nTQCB:TQCB1\nTQOB:TQOB1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", path)
+
+	cfg, err := loadExportConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan := buildExportPlan(orderbookTestCatalog(), cfg)
+	if got := quoteSymbols(plan); len(got) != 2 || got[0] != (Symbol{Board: "TQCB", SecCode: "TQCB1"}) || got[1] != (Symbol{Board: "TQOB", SecCode: "TQOB1"}) {
+		t.Fatalf("file quotes = %+v", got)
+	}
+
+	if err := os.WriteFile(path, []byte("TQOY:TQOY1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err = loadExportConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan = buildExportPlan(orderbookTestCatalog(), cfg)
+	if got := quoteSymbols(plan); len(got) != 1 || got[0] != (Symbol{Board: "TQOY", SecCode: "TQOY1"}) {
+		t.Fatalf("reloaded file quotes = %+v", got)
+	}
+
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "ALL")
+	reloaded, err := loadExportConfig()
+	if err == nil {
+		t.Fatal("conflict between EXPORT_ORDERBOOK_CODES and EXPORT_ORDERBOOK_UNIVERSE_FILE must be an error")
+	}
+	if !strings.Contains(err.Error(), "EXPORT_ORDERBOOK_CODES") || !strings.Contains(err.Error(), "EXPORT_ORDERBOOK_UNIVERSE_FILE") {
+		t.Fatalf("conflict error = %v", err)
+	}
+	if plan := buildExportPlan(orderbookTestCatalog(), reloaded); len(plan.Quotes) != 0 {
+		t.Fatalf("conflict must not enable partial L2: %+v", plan.Quotes)
+	}
+
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "")
+	if err := os.WriteFile(path, []byte("SBER\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadExportConfig(); err == nil {
+		t.Fatal("board-less file entry must be rejected")
+	}
+	if err := os.WriteFile(path, []byte("# empty\n\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadExportConfig(); err == nil {
+		t.Fatal("empty orderbook universe file must be rejected")
+	}
+
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", filepath.Join(dir, "missing.txt"))
+	if _, err := loadExportConfig(); err == nil {
+		t.Fatal("missing orderbook universe file must be rejected")
+	}
+
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "TQCB:TQCB1,TQCB")
+	if _, err := loadExportConfig(); err == nil {
+		t.Fatal("malformed board:sec_code must be rejected")
+	}
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "ALL,TQCB:TQCB1")
+	if _, err := loadExportConfig(); err == nil {
+		t.Fatal("ALL combined with explicit symbols must be rejected")
+	}
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "")
+	cfg, err = loadExportConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan := buildExportPlan(orderbookTestCatalog(), cfg); len(plan.Quotes) != 0 {
+		t.Fatalf("empty config must disable L2: %+v", plan.Quotes)
+	}
+}
+
+func TestConfigLoaderKeepsLastGoodOrderbookConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "orderbook.txt")
+	if err := os.WriteFile(path, []byte("TQCB:TQCB1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", path)
+	loader := newConfigLoader(loadExportConfig)
+
+	first, err := loader.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := quoteSymbols(buildExportPlan(orderbookTestCatalog(), first)); len(got) != 1 || got[0] != (Symbol{Board: "TQCB", SecCode: "TQCB1"}) {
+		t.Fatalf("first orderbook quotes = %+v", got)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	second, err := loader.Load()
+	if err != nil {
+		t.Fatalf("reload failure must keep last-good orderbook config, got error: %v", err)
+	}
+	if got := quoteSymbols(buildExportPlan(orderbookTestCatalog(), second)); len(got) != 1 || got[0] != (Symbol{Board: "TQCB", SecCode: "TQCB1"}) {
+		t.Fatalf("reload failure lost orderbook config: %+v", got)
+	}
+}
+
+func TestConfigLoaderFirstOrderbookConflictReturnsError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "orderbook.txt")
+	if err := os.WriteFile(path, []byte("TQCB:TQCB1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "ALL")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "ALL")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", path)
+
+	loader := newConfigLoader(loadExportConfig)
+	cfg, err := loader.Load()
+	if err == nil {
+		t.Fatalf("first Load with conflicting orderbook sources must fail, got cfg=%+v", cfg)
+	}
+	if !strings.Contains(err.Error(), "EXPORT_ORDERBOOK_CODES") || !strings.Contains(err.Error(), "EXPORT_ORDERBOOK_UNIVERSE_FILE") {
+		t.Fatalf("error = %v, want both source names", err)
+	}
+	if plan := buildExportPlan(orderbookTestCatalog(), cfg); len(plan.Quotes) != 0 {
+		t.Fatalf("failed first Load returned L2 selection: %+v", plan.Quotes)
+	}
+}
+
+func TestConfigLoaderFirstInvalidOrderbookFileReturnsError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "orderbook.txt")
+	if err := os.WriteFile(path, []byte("SBER\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", path)
+
+	loader := newConfigLoader(loadExportConfig)
+	if cfg, err := loader.Load(); err == nil {
+		t.Fatalf("first Load with invalid orderbook universe file must fail, got cfg=%+v", cfg)
+	}
+}
+
+func TestConfigLoaderKeepsLastGoodOrderbookOnReloadConflict(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "orderbook.txt")
+	if err := os.WriteFile(path, []byte("TQCB:TQCB1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", path)
+	loader := newConfigLoader(loadExportConfig)
+
+	if _, err := loader.Load(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "ALL")
+	second, err := loader.Load()
+	if err != nil {
+		t.Fatalf("reload conflict must keep last-good config, got error: %v", err)
+	}
+	if got := quoteSymbols(buildExportPlan(orderbookTestCatalog(), second)); len(got) != 1 || got[0] != (Symbol{Board: "TQCB", SecCode: "TQCB1"}) {
+		t.Fatalf("reload conflict lost orderbook config: %+v", got)
+	}
+}
+
+func TestConfigLoaderFirstTradeUniverseErrorIsReturned(t *testing.T) {
+	t.Setenv("EXPORT_SEC_BOARDS", "TQBR")
+	t.Setenv("EXPORT_ALL_TRADES", "SBER")
+	t.Setenv("EXPORT_UNIVERSE_FILE", filepath.Join(t.TempDir(), "missing.txt"))
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+
+	loader := newConfigLoader(loadExportConfig)
+	if cfg, err := loader.Load(); err == nil {
+		t.Fatalf("first Load with missing trade universe file must fail, got cfg=%+v", cfg)
+	}
+}
+
+func TestExportPlanOrderbookWarnsMissingExplicitSymbols(t *testing.T) {
+	t.Setenv("EXPORT_SEC_BOARDS", "TQCB,TQOB,TQOY")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "TQCB:TQCB1,TQCB:MISSING,TQOB:UNKNOWN")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+
+	cfg, err := loadExportConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+
+	plan := buildExportPlan(orderbookTestCatalog(), cfg)
+	if got := quoteSymbols(plan); len(got) != 1 || got[0] != (Symbol{Board: "TQCB", SecCode: "TQCB1"}) {
+		t.Fatalf("quotes = %+v, want only TQCB1", got)
+	}
+	var messages []string
+	for _, entry := range hook.AllEntries() {
+		messages = append(messages, entry.Message)
+		if strings.Contains(entry.Message, "orderbook") {
+			for _, want := range []string{"requested 3", "matched 1", "missing 2", "TQCB:MISSING", "TQOB:UNKNOWN"} {
+				if !strings.Contains(entry.Message, want) {
+					t.Fatalf("warning = %q, want %q; logs=%q", entry.Message, want, messages)
+				}
+			}
+			return
+		}
+	}
+	t.Fatalf("orderbook requested/matched/missing warning not logged; logs=%q", messages)
+}
+
+func TestExportPlanOrderbookMissingLogIsBounded(t *testing.T) {
+	cfg := baseExportConfig()
+	cfg.OrderbookSymbols = make([]Symbol, 0, 25)
+	for i := 1; i <= 25; i++ {
+		cfg.OrderbookSymbols = append(cfg.OrderbookSymbols, Symbol{Board: "TQCB", SecCode: fmt.Sprintf("MISS%02d", i)})
+	}
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+
+	plan := buildExportPlan(orderbookTestCatalog(), cfg)
+	if len(plan.Quotes) != 0 {
+		t.Fatalf("quotes = %+v, want none", plan.Quotes)
+	}
+	var messages []string
+	for _, entry := range hook.AllEntries() {
+		messages = append(messages, entry.Message)
+		if strings.Contains(entry.Message, "orderbook") {
+			for _, want := range []string{"requested 25", "matched 0", "missing 25", "(+15 more)"} {
+				if !strings.Contains(entry.Message, want) {
+					t.Fatalf("warning = %q, want %q; logs=%q", entry.Message, want, messages)
+				}
+			}
+			if strings.Contains(entry.Message, "MISS25") {
+				t.Fatalf("missing list is not bounded: %q", entry.Message)
+			}
+			return
+		}
+	}
+	t.Fatalf("bounded orderbook warning not logged; logs=%q", messages)
+}
+
+func TestExportConfigOrderbookAllRequiresResearchBoards(t *testing.T) {
+	cases := []struct {
+		name       string
+		boards     string
+		wantErr    bool
+		wantBoards []string
+	}{
+		{name: "research-order-a", boards: "TQCB,TQOB,TQOY", wantBoards: []string{"TQCB", "TQOB", "TQOY"}},
+		{name: "research-order-b", boards: "TQOY,TQCB,TQOB", wantBoards: []string{"TQOY", "TQCB", "TQOB"}},
+		{name: "research-duplicates", boards: "TQCB,TQOY,TQCB,TQOB", wantBoards: []string{"TQCB", "TQOY", "TQOB"}},
+		{name: "effective-default", boards: "", wantErr: true},
+		{name: "tqbr-only", boards: "TQBR", wantErr: true},
+		{name: "fut-only", boards: "FUT", wantErr: true},
+		{name: "mixed", boards: "TQBR,TQCB,TQOB,TQOY,FUT", wantErr: true},
+		{name: "partial", boards: "TQCB,TQOB", wantErr: true},
+		{name: "extra", boards: "TQCB,TQOB,TQOY,FUT", wantErr: true},
+		{name: "empty-entry", boards: "TQCB,,TQOB,TQOY", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("EXPORT_SEC_BOARDS", tc.boards)
+			t.Setenv("EXPORT_ORDERBOOK_CODES", "ALL")
+			t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+			t.Setenv("EXPORT_ALL_TRADES", "")
+			t.Setenv("EXPORT_UNIVERSE_FILE", "")
+			t.Setenv("EXPORT_SEC_CODES", "")
+			t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+			cfg, err := loadExportConfig()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("orderbook ALL on boards %q must be rejected", tc.boards)
+				}
+				if !strings.Contains(err.Error(), "EXPORT_SEC_BOARDS") || !strings.Contains(err.Error(), "TQCB,TQOB,TQOY") {
+					t.Fatalf("error = %v, want EXPORT_SEC_BOARDS/TQCB,TQOB,TQOY diagnostic", err)
+				}
+				if cfg.OrderbookAll || len(cfg.OrderbookSymbols) > 0 {
+					t.Fatalf("failed config must not leave partial L2 selection: %+v", cfg)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cfg.OrderbookAll {
+				t.Fatalf("research triple %q must enable orderbook ALL: %+v", tc.boards, cfg)
+			}
+			if got := strings.Join(cfg.Boards, ","); got != strings.Join(tc.wantBoards, ",") {
+				t.Fatalf("normalized boards = %q, want %q", cfg.Boards, tc.wantBoards)
+			}
+			plan := buildExportPlan(orderbookTestCatalog(), cfg)
+			if got := quoteSymbols(plan); len(got) != 4 {
+				t.Fatalf("research ALL quotes = %+v, want 4 across TQCB/TQOB/TQOY", got)
+			}
+		})
+	}
+
+	t.Run("explicit-small-list-unaffected", func(t *testing.T) {
+		t.Setenv("EXPORT_SEC_BOARDS", "TQBR,TQCB,TQOB,TQOY,FUT")
+		t.Setenv("EXPORT_ORDERBOOK_CODES", "TQCB:TQCB1,TQOB:TQOB1")
+		t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+		t.Setenv("EXPORT_ALL_TRADES", "")
+		t.Setenv("EXPORT_UNIVERSE_FILE", "")
+		t.Setenv("EXPORT_SEC_CODES", "")
+		t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+		cfg, err := loadExportConfig()
+		if err != nil {
+			t.Fatalf("explicit small-list path must stay allowed on mixed boards: %v", err)
+		}
+		if cfg.OrderbookAll {
+			t.Fatalf("explicit list must not set OrderbookAll: %+v", cfg)
+		}
+		if plan := buildExportPlan(orderbookTestCatalog(), cfg); len(quoteSymbols(plan)) != 2 {
+			t.Fatalf("explicit small-list quotes = %+v", quoteSymbols(plan))
+		}
+	})
 }
