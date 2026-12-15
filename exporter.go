@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -80,27 +81,6 @@ func historyWorkerAllocation(limit int, hasRegular, hasDaily bool) (int, int) {
 		daily = historyWorkerCount
 	}
 	return regular, daily
-}
-
-func excludeDailyHistoryCovered(plan exportPlan) exportPlan {
-	if len(plan.History) == 0 || len(plan.AllTrades) == 0 {
-		return plan
-	}
-	covered := make(map[Symbol]struct{}, len(plan.AllTrades))
-	for _, security := range plan.AllTrades {
-		covered[security.Symbol()] = struct{}{}
-	}
-	filtered := plan.History[:0]
-	for _, request := range plan.History {
-		if request.Kind.Period == 86400 {
-			if _, exists := covered[request.Security.Symbol()]; exists {
-				continue
-			}
-		}
-		filtered = append(filtered, request)
-	}
-	plan.History = filtered
-	return plan
 }
 
 // reconnectConfig controls the provider reopen backoff.
@@ -225,9 +205,6 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 			}
 		}
 	}
-	if cfg.DailyHistory {
-		plan = excludeDailyHistoryCovered(plan)
-	}
 	if hasCatalog && canSubscribe {
 		if err := checkSubscriptions(catalogSize, len(plan.AllTrades), len(plan.Quotations)); err != nil {
 			return err
@@ -267,7 +244,14 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 		log.Infof("TRANSAQ subscriptions restored")
 	}
 
-	dailyCandidates := newDailyHistoryCandidates(plan.AllTrades)
+	dailyCandidates := newDailyHistoryCandidates(plan.DailyHistory)
+	if cfg.DailyHistory {
+		// Positions may add trade-universe securities outside EXPORT_SEC_BOARDS;
+		// inactive ones (EXPORT_ALL_TRADES=ALL) have no series to request.
+		dailyCandidates.add(slices.DeleteFunc(slices.Clone(plan.AllTrades), func(sec Security) bool {
+			return sec.SecID == 0 || !sec.Active
+		}))
+	}
 	var dailyTrigger chan struct{}
 	dispatcher := newEventDispatcher(ctx, cfg, subscriber, plan.Subscription().AllTrades)
 	defer dispatcher.Close()
@@ -279,7 +263,7 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 				return err
 			}
 			if cfg.DailyHistory {
-				dailyCandidates.add(latePlan.AllTrades)
+				dailyCandidates.add(latePlan.DailyHistory)
 			}
 			return nil
 		}
@@ -338,7 +322,7 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 				}()
 			}
 		} else {
-			log.Debugf("provider %T cannot serve daily history; %d candidates skipped", session, len(plan.AllTrades))
+			log.Debugf("provider %T cannot serve daily history; %d candidates skipped", session, len(dailyCandidates.snapshot()))
 		}
 	}
 

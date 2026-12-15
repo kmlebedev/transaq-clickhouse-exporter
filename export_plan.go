@@ -195,6 +195,10 @@ type exportPlan struct {
 	SecInfo     []Security
 	History     []historyRequest
 	CandleCount int
+	// DailyHistory lists every active security on EXPORT_SEC_BOARDS when
+	// EXPORT_DAILY_HISTORY is on: the daily price must exist for all of them
+	// (all bonds for yield calculation), not only for the trade universe.
+	DailyHistory []Security
 }
 
 // Subscription renders the plan as the provider feed selection.
@@ -243,8 +247,7 @@ func buildExportPlan(catalog Catalog, cfg exportConfig) exportPlan {
 
 	for _, sec := range catalog.Securities {
 		inBoard := slices.Contains(cfg.Boards, sec.Board)
-		inTradeUniverse := inBoard && (cfg.AllTradesAll || hasCode(cfg.AllTradesCodes, sec.SecCode))
-		if inTradeUniverse {
+		if inBoard && (cfg.AllTradesAll || hasCode(cfg.AllTradesCodes, sec.SecCode)) {
 			if _, seen := seenTrades[sec.SecID]; !seen {
 				seenTrades[sec.SecID] = struct{}{}
 				plan.AllTrades = append(plan.AllTrades, sec)
@@ -261,6 +264,9 @@ func buildExportPlan(catalog Catalog, cfg exportConfig) exportPlan {
 			continue
 		}
 		plan.Securities = append(plan.Securities, sec)
+		if cfg.DailyHistory && inBoard {
+			plan.DailyHistory = append(plan.DailyHistory, sec)
+		}
 		if !inBoard || len(cfg.SecCodes) == 0 {
 			continue
 		}
@@ -272,9 +278,6 @@ func buildExportPlan(catalog Catalog, cfg exportConfig) exportPlan {
 			continue
 		}
 		for _, kind := range catalog.CandleKinds {
-			if cfg.DailyHistory && inTradeUniverse && kind.Period == 86400 {
-				continue
-			}
 			if !periodSelected(kind, cfg.PeriodSeconds) {
 				continue
 			}

@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"sync"
 	"time"
 
@@ -15,19 +14,12 @@ const (
 	historyRequestAttempts   = 3
 	dailyHistoryRetryMin     = 30 * time.Second
 	dailyHistoryRetryMax     = 15 * time.Minute
-	dailyHistoryMaxAgeDays   = 30
 )
 
 var (
-	historyRetryBase         = 500 * time.Millisecond
-	dailyHistoryBatchTimeout = 10 * time.Minute
-	dailyHistoryMaxFailures  = 5
+	historyRetryBase        = 500 * time.Millisecond
+	dailyHistoryMaxFailures = 5
 )
-
-type dailyHistoryResponse struct {
-	security Security
-	candles  []Candle
-}
 
 type dailyHistoryCandidates struct {
 	mu    sync.Mutex
@@ -174,9 +166,96 @@ func waitDailyHistory(
 	}
 }
 
-// fetchDailyHistory requests the latest daily series for every candidate. A
-// call returns failed candidates separately so the next cycle can retry only
-// them, without issuing the whole batch again.
+// dailyHistoryStats summarizes one Moscow day of daily-history work.
+type dailyHistoryStats struct {
+	ok   int
+	rows int
+	// last is the newest completed-day candle written per security; empty when
+	// the series held no traded completed day.
+	last map[Symbol]string
+}
+
+func newDailyHistoryStats() dailyHistoryStats {
+	return dailyHistoryStats{last: make(map[Symbol]string)}
+}
+
+// dailyHistorySummary describes how fresh the written prices are.
+type dailyHistorySummary struct {
+	latest   string // newest completed traded date across securities
+	onLatest int    // securities whose last traded day is latest
+	stale7d  int    // last traded day 7+ days before today
+	stale30d int    // last traded day 30+ days before today (subset of stale7d)
+	noTrades int    // series without a traded completed day
+}
+
+// summary reports the freshness of the last known prices relative to today
+// (Moscow date key). Stale securities still have a price, only an old one.
+func (s dailyHistoryStats) summary(today string) dailyHistorySummary {
+	var out dailyHistorySummary
+	day, err := time.ParseInLocation("2006-01-02", today, moscowLocation)
+	week, month := "", ""
+	if err == nil {
+		week = historyDateKey(day.AddDate(0, 0, -7))
+		month = historyDateKey(day.AddDate(0, 0, -30))
+	}
+	for _, date := range s.last {
+		if date == "" {
+			out.noTrades++
+			continue
+		}
+		if date > out.latest {
+			out.latest, out.onLatest = date, 0
+		}
+		if date == out.latest {
+			out.onLatest++
+		}
+		if date <= week {
+			out.stale7d++
+		}
+		if date <= month {
+			out.stale30d++
+		}
+	}
+	return out
+}
+
+// writeCompletedDailyCandles writes every candle of a completed Moscow day
+// (strictly before today) with actual trades. Writing all returned completed
+// days, not only the newest one, keeps the last known price of securities
+// that did not trade yesterday and fills gaps after a missed day; the
+// ReplacingMergeTree key (date, sec_code, period) makes the re-insert
+// idempotent.
+func writeCompletedDailyCandles(
+	security Security,
+	candles []Candle,
+	today string,
+	kind CandleKind,
+	write func(secCode string, period int, items []Candle),
+) (rows int, last string) {
+	items := make([]Candle, 0, len(candles))
+	for _, candle := range candles {
+		if !validCandleTime(candle.Time) || candle.Volume <= 0 {
+			continue
+		}
+		date := historyDateKey(candle.Time)
+		if date >= today {
+			continue
+		}
+		items = append(items, candle)
+		if date > last {
+			last = date
+		}
+	}
+	if len(items) > 0 {
+		write(security.SecCode, kind.ID, items)
+	}
+	return len(items), last
+}
+
+// fetchDailyHistory requests the latest daily series for every candidate and
+// writes each response as soon as it arrives, so a slow tail or a cancelled
+// context never discards the work already done. Failed candidates are
+// returned separately so the next cycle retries only them.
 func fetchDailyHistory(
 	ctx context.Context,
 	source HistorySource,
@@ -185,10 +264,13 @@ func fetchDailyHistory(
 	count int,
 	timeout time.Duration,
 	workers int,
-) ([]dailyHistoryResponse, []Security) {
-	responses := make([]dailyHistoryResponse, len(candidates))
-	failed := make([]bool, len(candidates))
-	jobs := make(chan int)
+	now func() time.Time,
+	write func(secCode string, period int, items []Candle),
+) (dailyHistoryStats, []Security) {
+	stats := newDailyHistoryStats()
+	var failed []Security
+	var mu sync.Mutex
+	jobs := make(chan Security)
 	var wg sync.WaitGroup
 	workerCount := workers
 	if workerCount <= 0 {
@@ -201,50 +283,44 @@ func fetchDailyHistory(
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for index := range jobs {
-				security := candidates[index]
+			for security := range jobs {
 				candles, err := historyWithRetry(ctx, source, historyRequest{
 					Security: security,
 					Kind:     kind,
 				}, count, true, timeout)
-				if err == nil && len(candles) == 0 {
-					err = errors.New("empty history response")
-				}
+				// An empty series is an answer, not a failure: securities that
+				// never traded (structured notes, far futures) are asked once a
+				// day instead of being retried all day long.
 				if err != nil {
-					if ctx.Err() == nil {
-						log.Warnf("daily gethistorydata %s period %d: %v", security.Symbol(), kind.ID, err)
+					if ctx.Err() != nil {
+						continue
 					}
-					failed[index] = true
+					log.Warnf("daily gethistorydata %s period %d: %v", security.Symbol(), kind.ID, err)
+					mu.Lock()
+					failed = append(failed, security)
+					mu.Unlock()
 					continue
 				}
-				responses[index] = dailyHistoryResponse{security: security, candles: candles}
+				rows, last := writeCompletedDailyCandles(security, candles, historyDateKey(now()), kind, write)
+				mu.Lock()
+				stats.ok++
+				stats.rows += rows
+				stats.last[security.Symbol()] = last
+				mu.Unlock()
 			}
 		}()
 	}
 sendLoop:
-	for index := range candidates {
+	for _, security := range candidates {
 		select {
-		case jobs <- index:
+		case jobs <- security:
 		case <-ctx.Done():
 			break sendLoop
 		}
 	}
 	close(jobs)
 	wg.Wait()
-
-	succeeded := make([]dailyHistoryResponse, 0, len(candidates))
-	var retry []Security
-	for index, security := range candidates {
-		if ctx.Err() != nil {
-			return succeeded, candidates[index:]
-		}
-		if failed[index] {
-			retry = append(retry, security)
-			continue
-		}
-		succeeded = append(succeeded, responses[index])
-	}
-	return succeeded, retry
+	return stats, failed
 }
 
 func historyWithRetry(
@@ -287,93 +363,10 @@ func historyWithRetry(
 	return nil, lastErr
 }
 
-// selectDailyHistory derives the last completed Moscow trading date from the
-// native series and returns only target-date candles with actual trades. When
-// forcedDate is set, retries reuse the date already established by the batch.
-// loaded counts securities with a target-date candle; traded counts securities
-// written to ClickHouse (positive volume).
-func selectDailyHistory(
-	responses []dailyHistoryResponse,
-	now time.Time,
-	forcedDate string,
-	kind CandleKind,
-	write func(secCode string, period int, items []Candle),
-) (targetDate string, loaded int, traded int) {
-	today := historyDateKey(now)
-	oldest := historyDateKey(now.AddDate(0, 0, -dailyHistoryMaxAgeDays))
-	targetDate = forcedDate
-	if targetDate != "" && (targetDate >= today || targetDate < oldest) {
-		targetDate = ""
-	}
-	if targetDate == "" {
-		for _, response := range responses {
-			for _, candle := range response.candles {
-				if !validCandleTime(candle.Time) {
-					continue
-				}
-				date := historyDateKey(candle.Time)
-				if date < today && date >= oldest && date > targetDate {
-					targetDate = date
-				}
-			}
-		}
-	}
-	if targetDate == "" {
-		return "", 0, 0
-	}
-	for _, response := range responses {
-		hasTargetDate := false
-		wrote := false
-		for _, candle := range response.candles {
-			if !validCandleTime(candle.Time) || historyDateKey(candle.Time) != targetDate {
-				continue
-			}
-			hasTargetDate = true
-			if wrote || candle.Volume == 0 {
-				continue
-			}
-			write(response.security.SecCode, kind.ID, []Candle{candle})
-			wrote = true
-			traded++
-		}
-		if hasTargetDate {
-			loaded++
-		}
-	}
-	return targetDate, loaded, traded
-}
-
-func dailyHistoryBatch(
-	ctx context.Context,
-	source HistorySource,
-	candidates []Security,
-	kind CandleKind,
-	count int,
-	timeout time.Duration,
-	now time.Time,
-	forcedDate string,
-	write func(secCode string, period int, items []Candle),
-	workers int,
-) (string, int, int, []Security, error) {
-	if len(candidates) == 0 {
-		return forcedDate, 0, 0, nil, nil
-	}
-	if count <= 0 {
-		return forcedDate, 0, 0, nil, errors.New("daily history count must be positive")
-	}
-	batchCtx, cancel := context.WithTimeout(ctx, dailyHistoryBatchTimeout)
-	defer cancel()
-	responses, failed := fetchDailyHistory(batchCtx, source, candidates, kind, count, timeout, workers)
-	if err := batchCtx.Err(); err != nil {
-		if ctx.Err() != nil {
-			err = ctx.Err()
-		}
-		return forcedDate, 0, 0, failed, err
-	}
-	target, loaded, traded := selectDailyHistory(responses, now, forcedDate, kind, write)
-	return target, loaded, traded, failed, nil
-}
-
+// runDailyHistoryLoop keeps the last completed daily candle of every candidate
+// in ClickHouse: once per Moscow day it requests each candidate, retries
+// failures with backoff, picks up candidates added later in the session and
+// sleeps until the next Moscow day. A refresh trigger (SIGHUP) repeats the day.
 func runDailyHistoryLoop(
 	ctx context.Context,
 	source HistorySource,
@@ -386,157 +379,106 @@ func runDailyHistoryLoop(
 	write func(secCode string, period int, items []Candle),
 	workers int,
 ) {
-	var pending []Security
-	known := make(map[Symbol]struct{})
-	failures := make(map[Symbol]int)
-	targetDate := ""
-	targetDay := ""
-	dayLoaded := 0
-	dayTraded := 0
-	dayGaveUp := 0
+	if count <= 0 {
+		log.Warnf("Daily history disabled: count %d must be positive", count)
+		return
+	}
+	day := ""
+	var (
+		done       map[Symbol]struct{}
+		failures   map[Symbol]int
+		stats      dailyHistoryStats
+		gaveUp     int
+		dirty      bool
+		dayStarted time.Time
+	)
 	retryDelay := dailyHistoryRetryMin
-	forceRefresh := false
-	resetCandidates := func() {
-		pending = nil
-		known = make(map[Symbol]struct{})
-	}
-	resetDay := func() {
-		resetCandidates()
-		failures = make(map[Symbol]int)
-		targetDate = ""
-		targetDay = ""
-		dayLoaded = 0
-		dayTraded = 0
-		dayGaveUp = 0
-	}
-	for {
+	for ctx.Err() == nil {
+		if runDay := historyDateKey(now()); runDay != day {
+			if day != "" {
+				log.Infof("Daily history: date changed %s -> %s", day, runDay)
+			}
+			day = runDay
+			done = make(map[Symbol]struct{})
+			failures = make(map[Symbol]int)
+			stats = newDailyHistoryStats()
+			gaveUp = 0
+			dirty = false
+			retryDelay = dailyHistoryRetryMin
+		}
+		// Drain before the snapshot: a candidate added after it wakes the wait.
+		candidates.drainWake()
+		all := candidates.snapshot()
+		var pending []Security
+		for _, security := range all {
+			symbol := security.Symbol()
+			if _, ok := done[symbol]; ok || failures[symbol] >= dailyHistoryMaxFailures {
+				continue
+			}
+			pending = append(pending, security)
+		}
+		if len(pending) == 0 {
+			if dirty {
+				sum := stats.summary(day)
+				log.Infof(
+					"Daily history %s: candidates=%d ok=%d rows=%d latest=%s on_latest=%d "+
+						"stale_7d=%d stale_30d=%d no_trades=%d gave_up=%d elapsed=%s period=%d",
+					day, len(all), stats.ok, stats.rows, sum.latest, sum.onLatest,
+					sum.stale7d, sum.stale30d, sum.noTrades, gaveUp, now().Sub(dayStarted).Round(time.Second), kind.ID,
+				)
+				dirty = false
+			}
+			var reason dailyHistoryWakeReason
+			var err error
+			if len(all) == 0 {
+				reason, err = waitDailyHistory(ctx, dailyHistoryRetryMin, trigger, candidates.trigger())
+			} else {
+				reason, err = waitUntilNextMoscowDay(ctx, now(), trigger, candidates.trigger())
+			}
+			if err != nil {
+				return
+			}
+			if reason == dailyHistoryWakeRefresh {
+				log.Info("Daily history: full refresh requested")
+				day = ""
+			}
+			continue
+		}
+
+		if !dirty {
+			dayStarted = now()
+		}
+		batch, failed := fetchDailyHistory(ctx, source, pending, kind, count, timeout, workers, now, write)
 		if ctx.Err() != nil {
 			return
 		}
-		if forceRefresh {
-			log.Info("Daily history: full refresh requested")
-			resetDay()
-			retryDelay = dailyHistoryRetryMin
-			forceRefresh = false
+		dirty = true
+		stats.ok += batch.ok
+		stats.rows += batch.rows
+		for symbol, last := range batch.last {
+			stats.last[symbol] = last
+			done[symbol] = struct{}{}
 		}
-		current := now()
-		runDate := historyDateKey(current)
-		if targetDate != "" && targetDay != runDate {
-			log.Infof("Daily history: date changed %s -> %s, dropping forced %s", targetDay, runDate, targetDate)
-			resetDay()
+		if len(failed) == 0 {
 			retryDelay = dailyHistoryRetryMin
-		}
-		all := candidates.snapshot()
-		if len(all) == 0 {
-			reason, err := waitDailyHistory(ctx, dailyHistoryRetryMin, trigger, candidates.trigger())
-			if err != nil {
-				return
-			}
-			if reason == dailyHistoryWakeRefresh {
-				forceRefresh = true
-			}
 			continue
 		}
-		for _, security := range all {
+		for _, security := range failed {
 			symbol := security.Symbol()
-			if _, exists := known[symbol]; exists {
-				continue
-			}
-			known[symbol] = struct{}{}
-			pending = append(pending, security)
-		}
-		totalCandidates := len(known)
-		if len(pending) == 0 {
-			reason, err := waitDailyHistory(ctx, dailyHistoryRetryMin, trigger, candidates.trigger())
-			if err != nil {
-				return
-			}
-			if reason == dailyHistoryWakeRefresh {
-				forceRefresh = true
-			}
-			continue
-		}
-		target, loaded, traded, failed, err := dailyHistoryBatch(
-			ctx, source, pending, kind, count, timeout, current, targetDate, write, workers,
-		)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			log.Warnf("daily history batch: %v; retry in %s", err, retryDelay)
-		} else {
-			if target != "" {
-				if targetDate != target {
-					dayLoaded, dayTraded = 0, 0
-					failures = make(map[Symbol]int)
-					dayGaveUp = 0
-				}
-				targetDate = target
-				targetDay = runDate
-				dayLoaded += loaded
-				dayTraded += traded
-			}
-			stillRetry := make([]Security, 0, len(failed))
-			for _, security := range failed {
-				symbol := security.Symbol()
-				failures[symbol]++
-				if failures[symbol] >= dailyHistoryMaxFailures {
-					log.Warnf(
-						"Daily history %s: %s failed %d times; giving up until next day",
-						targetDate, symbol, failures[symbol],
-					)
-					dayGaveUp++
-					continue
-				}
-				stillRetry = append(stillRetry, security)
-			}
-			if len(stillRetry) == 0 && targetDate != "" {
-				log.Infof(
-					"Daily history %s: candidates=%d loaded=%d traded=%d failed=%d period=%d",
-					targetDate, totalCandidates, dayLoaded, dayTraded, dayGaveUp, kind.ID,
-				)
-				pending = nil
-				retryDelay = dailyHistoryRetryMin
-				if historyDateKey(now()) != runDate {
-					continue
-				}
-				candidates.drainWake()
-				hasNew := false
-				for _, security := range candidates.snapshot() {
-					if _, exists := known[security.Symbol()]; !exists {
-						hasNew = true
-						break
-					}
-				}
-				if hasNew {
-					continue
-				}
-				reason, waitErr := waitUntilNextMoscowDay(ctx, now(), trigger, candidates.trigger())
-				if waitErr != nil {
-					return
-				}
-				if reason == dailyHistoryWakeRefresh {
-					forceRefresh = true
-				}
-				continue
-			}
-			if targetDate == "" {
-				log.Warnf("Daily history: no completed trading date in %d responses; retry in %s", totalCandidates, retryDelay)
-				resetDay()
-			} else {
-				log.Warnf(
-					"Daily history %s: candidates=%d loaded=%d traded=%d, %d failed; retry in %s",
-					targetDate, totalCandidates, dayLoaded, dayTraded, len(stillRetry), retryDelay,
-				)
-				pending = append([]Security(nil), stillRetry...)
+			failures[symbol]++
+			if failures[symbol] >= dailyHistoryMaxFailures {
+				log.Warnf("Daily history %s: %s failed %d times; giving up until next day", day, symbol, failures[symbol])
+				gaveUp++
 			}
 		}
+		log.Warnf("Daily history %s: %d of %d failed; retry in %s", day, len(failed), len(pending), retryDelay)
 		reason, err := waitDailyHistory(ctx, retryDelay, trigger, candidates.trigger())
 		if err != nil {
 			return
 		}
 		if reason == dailyHistoryWakeRefresh {
-			forceRefresh = true
+			log.Info("Daily history: full refresh requested")
+			day = ""
 		}
 		retryDelay = nextRetryDelay(retryDelay, dailyHistoryRetryMax)
 	}

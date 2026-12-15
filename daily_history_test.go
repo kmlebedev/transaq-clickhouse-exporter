@@ -13,120 +13,88 @@ func mskDate(year int, month time.Month, day int) time.Time {
 	return time.Date(year, month, day, 0, 0, 0, 0, moscowLocation)
 }
 
-func TestSelectDailyHistoryUsesLastCompletedDateAndPositiveVolume(t *testing.T) {
+type dailyWrite struct {
+	code   string
+	period int
+	items  []Candle
+}
+
+func recordDailyWrites(mu *sync.Mutex, writes *[]dailyWrite) func(string, int, []Candle) {
+	return func(code string, period int, items []Candle) {
+		mu.Lock()
+		defer mu.Unlock()
+		*writes = append(*writes, dailyWrite{code, period, items})
+	}
+}
+
+// Пишутся все завершённые дни с торгами: неликвидная облигация сохраняет
+// последнюю известную цену, а сегодняшняя незавершённая свеча не пишется.
+func TestWriteCompletedDailyCandles(t *testing.T) {
 	kind := CandleKind{ID: 5, Period: 86400, Name: "1 день"}
-	responses := []dailyHistoryResponse{
-		{
-			security: Security{Board: "TQBR", SecCode: "SBER"},
-			candles: []Candle{
-				{Time: mskDate(2026, time.December, 15), Volume: 10},
-				{Time: mskDate(2026, time.December, 14), Volume: 100},
-			},
+	var mu sync.Mutex
+	var writes []dailyWrite
+	write := recordDailyWrites(&mu, &writes)
+
+	rows, last := writeCompletedDailyCandles(
+		Security{Board: "TQBR", SecCode: "SBER"},
+		[]Candle{
+			{Time: mskDate(2026, time.December, 12), Volume: 70},
+			{Time: mskDate(2026, time.December, 14), Volume: 100},
+			{Time: mskDate(2026, time.December, 15), Volume: 10},
 		},
-		{
-			security: Security{Board: "TQBR", SecCode: "GAZP"},
-			candles: []Candle{
-				{Time: mskDate(2026, time.December, 15), Volume: 10},
-				{Time: mskDate(2026, time.December, 14), Volume: 0},
-			},
+		"2026-12-15", kind, write,
+	)
+	if rows != 2 || last != "2026-12-14" {
+		t.Fatalf("SBER rows=%d last=%q", rows, last)
+	}
+
+	rows, last = writeCompletedDailyCandles(
+		Security{Board: "TQOB", SecCode: "SU26238RMFS9"},
+		[]Candle{{Time: mskDate(2026, time.November, 20), Volume: 50}},
+		"2026-12-15", kind, write,
+	)
+	if rows != 1 || last != "2026-11-20" {
+		t.Fatalf("illiquid bond rows=%d last=%q", rows, last)
+	}
+
+	rows, last = writeCompletedDailyCandles(
+		Security{Board: "TQBR", SecCode: "GAZP"},
+		[]Candle{
+			{Volume: 10},
+			{Time: mskDate(2026, time.December, 14), Volume: 0},
+			{Time: mskDate(2026, time.December, 15), Volume: 10},
 		},
-		{
-			security: Security{Board: "TQOB", SecCode: "SU26238RMFS9"},
-			candles: []Candle{
-				{Time: mskDate(2026, time.December, 11), Volume: 50},
-			},
-		},
+		"2026-12-15", kind, write,
+	)
+	if rows != 0 || last != "" {
+		t.Fatalf("GAZP rows=%d last=%q", rows, last)
 	}
-	var writes []struct {
-		code   string
-		period int
-		items  []Candle
-	}
-	now := mskDate(2026, time.December, 15).Add(11 * time.Hour)
-	target, loaded, traded := selectDailyHistory(responses, now, "", kind, func(code string, period int, items []Candle) {
-		writes = append(writes, struct {
-			code   string
-			period int
-			items  []Candle
-		}{code, period, items})
-	})
-	if target != "2026-12-14" || loaded != 2 || traded != 1 {
-		t.Fatalf("target=%q loaded=%d traded=%d", target, loaded, traded)
-	}
-	if len(writes) != 1 || writes[0].code != "SBER" || writes[0].period != 5 {
+
+	if len(writes) != 2 || writes[0].code != "SBER" || writes[0].period != 5 || len(writes[0].items) != 2 ||
+		writes[1].code != "SU26238RMFS9" {
 		t.Fatalf("writes=%+v", writes)
 	}
-	if historyDateKey(writes[0].items[0].Time) != target {
-		t.Fatalf("candle date=%s want=%s", historyDateKey(writes[0].items[0].Time), target)
+}
+
+func TestDailyHistoryStatsSummary(t *testing.T) {
+	stats := newDailyHistoryStats()
+	stats.last[Symbol{Board: "TQBR", SecCode: "SBER"}] = "2026-12-14"
+	stats.last[Symbol{Board: "TQBR", SecCode: "GAZP"}] = "2026-12-14"
+	stats.last[Symbol{Board: "TQOB", SecCode: "SU26238RMFS9"}] = "2026-11-20"
+	stats.last[Symbol{Board: "TQCB", SecCode: "RU000A0"}] = "2026-12-08"
+	stats.last[Symbol{Board: "TQBR", SecCode: "NEW"}] = ""
+	got := stats.summary("2026-12-15")
+	want := dailyHistorySummary{latest: "2026-12-14", onLatest: 2, stale7d: 2, stale30d: 0, noTrades: 1}
+	if got != want {
+		t.Fatalf("summary=%+v want=%+v", got, want)
+	}
+	stats.last[Symbol{Board: "TQCB", SecCode: "RU000A1"}] = "2026-11-15"
+	if got := stats.summary("2026-12-15"); got.stale7d != 3 || got.stale30d != 1 {
+		t.Fatalf("summary=%+v", got)
 	}
 }
 
-func TestSelectDailyHistoryHolidayAndWeekend(t *testing.T) {
-	responses := []dailyHistoryResponse{{
-		security: Security{Board: "FUT", SecCode: "SiZ6"},
-		candles: []Candle{
-			{Time: mskDate(2026, time.December, 11), Volume: 10},
-			{Time: mskDate(2026, time.December, 10), Volume: 20},
-		},
-	}}
-	now := mskDate(2026, time.December, 14).Add(9 * time.Hour)
-	target, loaded, _ := selectDailyHistory(responses, now, "", CandleKind{ID: 5}, func(string, int, []Candle) {})
-	if target != "2026-12-11" || loaded != 1 {
-		t.Fatalf("target=%q loaded=%d", target, loaded)
-	}
-}
-
-func TestSelectDailyHistoryForcedDateForRetry(t *testing.T) {
-	responses := []dailyHistoryResponse{{
-		security: Security{Board: "TQBR", SecCode: "SBER"},
-		candles:  []Candle{{Time: mskDate(2026, time.December, 14), Volume: 100}},
-	}}
-	now := mskDate(2026, time.December, 15).Add(9 * time.Hour)
-	target, loaded, traded := selectDailyHistory(responses, now, "2026-12-11", CandleKind{ID: 5}, func(string, int, []Candle) {})
-	if target != "2026-12-11" || loaded != 0 || traded != 0 {
-		t.Fatalf("forced target=%q loaded=%d traded=%d", target, loaded, traded)
-	}
-}
-
-func TestSelectDailyHistoryIgnoresZeroAndStaleDates(t *testing.T) {
-	responses := []dailyHistoryResponse{{
-		security: Security{Board: "TQBR", SecCode: "SBER"},
-		candles: []Candle{
-			{Volume: 10},
-			{Time: mskDate(2020, time.January, 10), Volume: 20},
-		},
-	}, {
-		security: Security{Board: "TQBR", SecCode: "GAZP"},
-		candles:  []Candle{{Time: mskDate(2026, time.December, 14), Volume: 30}},
-	}}
-	now := mskDate(2026, time.December, 15).Add(9 * time.Hour)
-	var writes int
-	target, loaded, traded := selectDailyHistory(responses, now, "", CandleKind{ID: 5}, func(string, int, []Candle) {
-		writes++
-	})
-	if target != "2026-12-14" || loaded != 1 || traded != 1 || writes != 1 {
-		t.Fatalf("target=%q loaded=%d traded=%d writes=%d", target, loaded, traded, writes)
-	}
-
-	target, loaded, traded = selectDailyHistory(responses[:1], now, "", CandleKind{ID: 5}, func(string, int, []Candle) {
-		writes++
-	})
-	if target != "" || loaded != 0 || traded != 0 || writes != 1 {
-		t.Fatalf("stale target=%q loaded=%d traded=%d writes=%d", target, loaded, traded, writes)
-	}
-}
-
-func TestSelectDailyHistoryIgnoresInvalidForcedDate(t *testing.T) {
-	responses := []dailyHistoryResponse{{
-		security: Security{Board: "TQBR", SecCode: "SBER"},
-		candles:  []Candle{{Time: mskDate(2026, time.December, 14), Volume: 100}},
-	}}
-	now := mskDate(2026, time.December, 15).Add(9 * time.Hour)
-	target, loaded, _ := selectDailyHistory(responses, now, "0001-01-01", CandleKind{ID: 5}, func(string, int, []Candle) {})
-	if target != "2026-12-14" || loaded != 1 {
-		t.Fatalf("target=%q loaded=%d", target, loaded)
-	}
-}
+func dailyTestNow() time.Time { return mskDate(2026, time.December, 15).Add(12 * time.Hour) }
 
 type dailyFakeHistorySource struct {
 	mu       sync.Mutex
@@ -193,11 +161,12 @@ func TestFetchDailyHistoryRetriesOnlyFailedCandidate(t *testing.T) {
 		},
 		fail: map[string]error{"GAZP": errors.New("timeout")},
 	}
-	responses, failed := fetchDailyHistory(
+	stats, failed := fetchDailyHistory(
 		context.Background(), source, candidates, CandleKind{ID: 5}, 3, time.Second, historyWorkerCount,
+		dailyTestNow, func(string, int, []Candle) {},
 	)
-	if len(responses) != 1 || len(failed) != 1 || failed[0].SecCode != "GAZP" {
-		t.Fatalf("responses=%d failed=%+v", len(responses), failed)
+	if stats.ok != 1 || stats.rows != 1 || len(failed) != 1 || failed[0].SecCode != "GAZP" {
+		t.Fatalf("ok=%d rows=%d failed=%+v", stats.ok, stats.rows, failed)
 	}
 }
 
@@ -210,7 +179,7 @@ func TestFetchDailyHistoryTimesOutAndCancelsStuckRequest(t *testing.T) {
 		delays: map[string]time.Duration{"SBER": 5 * time.Second},
 	}
 	started := time.Now()
-	responses, failed := fetchDailyHistory(
+	stats, failed := fetchDailyHistory(
 		context.Background(),
 		source,
 		[]Security{{SecID: 1, Board: "TQBR", SecCode: "SBER"}},
@@ -218,9 +187,11 @@ func TestFetchDailyHistoryTimesOutAndCancelsStuckRequest(t *testing.T) {
 		3,
 		10*time.Millisecond,
 		historyWorkerCount,
+		dailyTestNow,
+		func(string, int, []Candle) {},
 	)
-	if len(responses) != 0 || len(failed) != 1 {
-		t.Fatalf("responses=%d failed=%d", len(responses), len(failed))
+	if stats.ok != 0 || len(failed) != 1 {
+		t.Fatalf("ok=%d failed=%d", stats.ok, len(failed))
 	}
 	if source.cancels.Load() != historyRequestAttempts {
 		t.Fatalf("cancels=%d want=%d", source.cancels.Load(), historyRequestAttempts)
@@ -242,7 +213,10 @@ func TestFetchDailyHistoryConcurrencyBounded(t *testing.T) {
 		candidates = append(candidates, Security{SecID: i + 1, Board: "TQBR", SecCode: code})
 		source.delays[code] = 20 * time.Millisecond
 	}
-	fetchDailyHistory(context.Background(), source, candidates, CandleKind{ID: 5}, 3, time.Second, historyWorkerCount)
+	fetchDailyHistory(
+		context.Background(), source, candidates, CandleKind{ID: 5}, 3, time.Second, historyWorkerCount,
+		dailyTestNow, func(string, int, []Candle) {},
+	)
 	if peak := source.peak.Load(); peak > historyWorkerCount {
 		t.Fatalf("peak concurrency=%d > %d", peak, historyWorkerCount)
 	}
@@ -379,57 +353,63 @@ func TestRunDailyHistoryLoopResetsForcedDateOnDayChange(t *testing.T) {
 	}
 }
 
-func TestDailyHistoryBatchTimeout(t *testing.T) {
-	oldTimeout := dailyHistoryBatchTimeout
-	dailyHistoryBatchTimeout = 20 * time.Millisecond
-	t.Cleanup(func() { dailyHistoryBatchTimeout = oldTimeout })
-
+// Ответ пишется сразу, не дожидаясь медленного хвоста пачки: отмена или
+// зависший запрос не теряют уже полученные цены (3000+ облигаций не
+// укладываются в одно окно).
+func TestFetchDailyHistoryWritesBeforeSlowTail(t *testing.T) {
 	source := &dailyFakeHistorySource{
-		delays: map[string]time.Duration{"SBER": time.Second},
+		byCode: map[string][]Candle{
+			"SBER": {{Time: mskDate(2026, time.December, 14), Volume: 1}},
+		},
+		delays: map[string]time.Duration{"GAZP": 5 * time.Second},
 	}
-	var writes int
-	_, _, _, _, err := dailyHistoryBatch(
-		context.Background(),
-		source,
-		[]Security{{SecID: 1, Board: "TQBR", SecCode: "SBER"}},
-		CandleKind{ID: 5, Period: 86400},
-		3,
-		5*time.Second,
-		mskDate(2026, time.December, 15).Add(10*time.Hour),
-		"",
-		func(string, int, []Candle) { writes++ },
-		historyWorkerCount,
-	)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("err=%v, want deadline exceeded", err)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	written := make(chan string, 2)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fetchDailyHistory(
+			ctx, source,
+			[]Security{{SecID: 2, Board: "TQBR", SecCode: "GAZP"}, {SecID: 1, Board: "TQBR", SecCode: "SBER"}},
+			CandleKind{ID: 5, Period: 86400}, 3, 10*time.Second, 2, dailyTestNow,
+			func(code string, _ int, _ []Candle) { written <- code },
+		)
+	}()
+	select {
+	case code := <-written:
+		if code != "SBER" {
+			t.Fatalf("written %s, want SBER", code)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SBER was not written while GAZP is still pending")
 	}
-	if writes != 0 {
-		t.Fatalf("writes=%d, want 0 on batch timeout", writes)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("fetch did not stop on cancel")
 	}
 }
 
 type emptySeriesSource struct {
 	sberCalls atomic.Int32
 	gazpCalls atomic.Int32
+	gazpErr   error // nil: GAZP answers with an empty series
 }
 
 func (s *emptySeriesSource) History(_ context.Context, req HistoryRequest) ([]Candle, error) {
 	if req.Symbol.SecCode == "GAZP" {
 		s.gazpCalls.Add(1)
-		return nil, nil
+		return nil, s.gazpErr
 	}
 	s.sberCalls.Add(1)
 	return []Candle{{Time: mskDate(2026, time.December, 14), Volume: 100}}, nil
 }
 
-func TestRunDailyHistoryLoopGivesUpRepeatedFailures(t *testing.T) {
-	oldMax := dailyHistoryMaxFailures
-	dailyHistoryMaxFailures = 2
-	t.Cleanup(func() { dailyHistoryMaxFailures = oldMax })
-
-	source := &emptySeriesSource{}
+func runDailyLoopScenario(t *testing.T, source *emptySeriesSource) (wait func(gazpCalls int32), writes *atomic.Int32) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 	candidates := newDailyHistoryCandidates([]Security{
 		{SecID: 1, Board: "TQBR", SecCode: "SBER"},
 		{SecID: 2, Board: "TQBR", SecCode: "GAZP"},
@@ -446,7 +426,7 @@ func TestRunDailyHistoryLoopGivesUpRepeatedFailures(t *testing.T) {
 			}
 		}
 	}()
-	var writes atomic.Int32
+	writes = &atomic.Int32{}
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -463,22 +443,47 @@ func TestRunDailyHistoryLoopGivesUpRepeatedFailures(t *testing.T) {
 			historyWorkerCount,
 		)
 	}()
-	deadline := time.Now().Add(2 * time.Second)
-	for source.gazpCalls.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(time.Second):
+			t.Error("daily history loop did not stop")
+		}
+	})
+	return func(gazpCalls int32) {
+		deadline := time.Now().Add(2 * time.Second)
+		for source.gazpCalls.Load() < gazpCalls && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}, writes
+}
+
+func TestRunDailyHistoryLoopGivesUpRepeatedFailures(t *testing.T) {
+	oldMax, oldRetry := dailyHistoryMaxFailures, historyRetryBase
+	dailyHistoryMaxFailures, historyRetryBase = 2, time.Millisecond
+	t.Cleanup(func() { dailyHistoryMaxFailures, historyRetryBase = oldMax, oldRetry })
+
+	source := &emptySeriesSource{gazpErr: errors.New("transient")}
+	wait, writes := runDailyLoopScenario(t, source)
+	want := int32(2 * historyRequestAttempts)
+	wait(want)
+	if source.sberCalls.Load() != 1 || source.gazpCalls.Load() != want || writes.Load() != 1 {
+		t.Fatalf("sber=%d gazp=%d writes=%d, want 1/%d/1",
+			source.sberCalls.Load(), source.gazpCalls.Load(), writes.Load(), want)
 	}
-	time.Sleep(50 * time.Millisecond)
-	if source.sberCalls.Load() != 1 || source.gazpCalls.Load() != 2 || writes.Load() != 1 {
-		t.Fatalf(
-			"sber=%d gazp=%d writes=%d, want 1/2/1",
-			source.sberCalls.Load(), source.gazpCalls.Load(), writes.Load(),
-		)
-	}
-	cancel()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("daily history loop did not stop")
+}
+
+// Пустая серия (бумага ни разу не торговалась) — ответ, а не ошибка: один
+// запрос в день без повторов.
+func TestRunDailyHistoryLoopEmptySeriesAskedOncePerDay(t *testing.T) {
+	source := &emptySeriesSource{}
+	wait, writes := runDailyLoopScenario(t, source)
+	wait(1)
+	if source.sberCalls.Load() != 1 || source.gazpCalls.Load() != 1 || writes.Load() != 1 {
+		t.Fatalf("sber=%d gazp=%d writes=%d, want 1/1/1",
+			source.sberCalls.Load(), source.gazpCalls.Load(), writes.Load())
 	}
 }
 
