@@ -594,24 +594,28 @@ func (w *orderbookWriter) failSessionStatus(sessionID string, meta orderbookEven
 		reason = OrderbookReasonSessionError
 	}
 	var targets []*orderbookBook
-	keys := make([]Symbol, 0, 4)
-	if w.opts.OrderbookEnabled || w.seenQuotes || len(w.books) > 0 {
-		keys = append(keys, stormGlobalSymbol)
-	}
 	for _, key := range w.sortedBookKeys() {
 		if sessionID != "" && key.SessionID != sessionID {
 			continue
 		}
 		book := w.books[key]
-		if book == nil {
+		if book == nil || !book.synced {
 			continue
 		}
-		if book.synced {
-			targets = append(targets, book)
-			keys = append(keys, Symbol{Board: key.Board, SecCode: key.SecCode})
-		}
+		targets = append(targets, book)
 	}
-	stormErr := w.recordInvalid(keys, meta.ObservedAt, reason)
+	// Pure connectivity statuses/session failures without any built L2 book
+	// still escalate the supervised reconnect, but never count toward the
+	// resnapshot storm breaker.
+	var stormErr error
+	if len(targets) > 0 {
+		keys := make([]Symbol, 0, len(targets)+1)
+		keys = append(keys, stormGlobalSymbol)
+		for _, book := range targets {
+			keys = append(keys, Symbol{Board: book.key.Board, SecCode: book.key.SecCode})
+		}
+		stormErr = w.recordInvalid(keys, meta.ObservedAt, reason)
+	}
 	gapReason := reason
 	if stormErr != nil {
 		gapReason = OrderbookReasonResnapshotStorm

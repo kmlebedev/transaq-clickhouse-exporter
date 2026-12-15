@@ -214,6 +214,7 @@ type obReconnectSession struct {
 	mu      sync.Mutex
 	subs    []Subscription
 	events  []Event
+	runErr  error
 	wait    bool
 }
 
@@ -239,6 +240,9 @@ func (s *obReconnectSession) Run(ctx context.Context, handler func(Event) error)
 		if err := handler(event); err != nil {
 			return err
 		}
+	}
+	if s.runErr != nil {
+		return s.runErr
 	}
 	if s.wait {
 		<-ctx.Done()
@@ -1698,5 +1702,135 @@ func TestOrderbookRecoverFlushesTrailingBeforeEscalation(t *testing.T) {
 	}
 	if !gapFound {
 		t.Fatal("recover gap seq 3 missing")
+	}
+}
+
+func TestOrderbookConnectivityFailuresDoNotTripStorm(t *testing.T) {
+	fake := newObFakeConn()
+	useObFakeConn(t, fake)
+	t.Setenv(EnvOrderbookBatchSize, "1000")
+	t.Setenv(EnvOrderbookFlushMS, "60000")
+	t.Setenv(EnvOrderbookSnapshotMS, "60000")
+	t.Setenv(EnvOrderbookInvalidThreshold, "2")
+	t.Setenv(EnvOrderbookInvalidWindowMS, "60000")
+
+	const failures = 5
+	provider := &fakeProvider{factory: func(attempt int) (Session, error) {
+		if attempt <= failures {
+			return &obReconnectSession{
+				catalog: obReconnectCatalog(),
+				runErr:  errors.New("broker unavailable"),
+			}, nil
+		}
+		return &obReconnectSession{
+			catalog: obReconnectCatalog(),
+			events: []Event{
+				obEvent(obSession2, 1, "TQCB", "BOND1",
+					obBid(99, 5, ""), obAsk(101, 5, "")),
+			},
+		}, nil
+	}}
+	cfg := exportConfig{OrderbookSymbols: []Symbol{{Board: "TQCB", SecCode: "BOND1"}}}
+	err := runExporter(context.Background(), provider, cfg, reconnectConfig{
+		RetryMin: time.Millisecond, RetryMax: time.Millisecond, SessionStableAfter: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("clean connectivity failures stopped supervisor: %v", err)
+	}
+	if provider.opens != failures+1 {
+		t.Fatalf("provider opens = %d, want %d (all reconnects + healthy session)", provider.opens, failures+1)
+	}
+	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
+		if row[9] == "gap" && row[15] == "resnapshot_storm" {
+			t.Fatalf("clean connectivity failure produced storm gap: %#v", row)
+		}
+	}
+	snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
+	if len(snaps) != 1 || snaps[0][4] != obSession2 || snaps[0][13] != "ok" {
+		t.Fatalf("healthy session snapshot = %#v", snaps)
+	}
+}
+
+func TestOrderbookCleanStatusWithoutBooksDoesNotCountStorm(t *testing.T) {
+	fake := newObFakeConn()
+	useObFakeConn(t, fake)
+	breaker := newOrderbookStormBreaker(orderbookStormConfig{Threshold: 2, Window: time.Minute})
+	runWriter := func(name string, push func(*orderbookWriter), allowStorm bool) error {
+		t.Helper()
+		opts := obOptions(time.Hour)
+		opts.OrderbookEnabled = true
+		opts.Breaker = breaker
+		writer := newOrderbookWriter(opts)
+		push(writer)
+		fatal := waitObWriterFatal(t, writer)
+		closeErr := writer.Close()
+		if closeErr == nil {
+			t.Fatalf("%s: Close must report escalation error", name)
+		} else if errors.Is(closeErr, errOrderbookResnapshotStorm) && !allowStorm {
+			t.Fatalf("%s: clean connectivity event tripped storm: %v", name, closeErr)
+		} else if !errors.Is(closeErr, errOrderbookResnapshotRequired) && !errors.Is(closeErr, errOrderbookResnapshotStorm) {
+			t.Fatalf("%s: Close error = %v, want resnapshot required", name, closeErr)
+		}
+		return fatal
+	}
+
+	// Threshold+1 clean Recover statuses without any book: safe escalation, no storm.
+	for i := 0; i < 5; i++ {
+		fatal := runWriter("recover-no-books", func(w *orderbookWriter) {
+			if err := w.Push(obStatus(true, true, obSession1, "")); err != nil {
+				t.Fatal(err)
+			}
+		}, false)
+		if !errors.Is(fatal, errOrderbookResnapshotRequired) || errors.Is(fatal, errOrderbookResnapshotStorm) {
+			t.Fatalf("clean recover %d fatal = %v, want resnapshot required without storm", i, fatal)
+		}
+	}
+	// Threshold+1 clean Err/!Connected statuses without any book.
+	for i := 0; i < 5; i++ {
+		fatal := runWriter("error-no-books", func(w *orderbookWriter) {
+			if err := w.Push(obStatus(false, false, obSession1, "broker unavailable")); err != nil {
+				t.Fatal(err)
+			}
+		}, false)
+		if !errors.Is(fatal, errOrderbookResnapshotRequired) || errors.Is(fatal, errOrderbookResnapshotStorm) {
+			t.Fatalf("clean error status %d fatal = %v, want resnapshot required without storm", i, fatal)
+		}
+	}
+	// Threshold+1 clean SessionFailed calls without any book.
+	for i := 0; i < 5; i++ {
+		fatal := runWriter("session-failed-no-books", func(w *orderbookWriter) {
+			w.SessionFailed(OrderbookReasonSessionError)
+		}, false)
+		if !errors.Is(fatal, errOrderbookResnapshotRequired) || errors.Is(fatal, errOrderbookResnapshotStorm) {
+			t.Fatalf("clean session_failed %d fatal = %v, want resnapshot required without storm", i, fatal)
+		}
+	}
+
+	// Control: same breaker still trips on real invalidations with affected books.
+	first := runWriter("real-invalid-1", func(w *orderbookWriter) {
+		if err := w.Push(obEvent(obSession1, 1, "TQCB", "BOND1",
+			obBid(99, 5, ""), obAsk(101, 5, ""))); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Push(obEvent(obSession1, 2, "TQCB", "BOND1",
+			obDeleteAsk(101, "MISSING-SOURCE"))); err != nil {
+			t.Fatal(err)
+		}
+	}, false)
+	if !errors.Is(first, errOrderbookResnapshotRequired) || errors.Is(first, errOrderbookResnapshotStorm) {
+		t.Fatalf("first real invalidation fatal = %v, want resnapshot required", first)
+	}
+	second := runWriter("real-invalid-2", func(w *orderbookWriter) {
+		if err := w.Push(obEvent(obSession2, 1, "TQCB", "BOND2",
+			obBid(99, 5, ""), obAsk(101, 5, ""))); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Push(obEvent(obSession2, 2, "TQCB", "BOND2",
+			obDeleteAsk(101, "MISSING-SOURCE"))); err != nil {
+			t.Fatal(err)
+		}
+	}, true)
+	if !errors.Is(second, errOrderbookResnapshotStorm) {
+		t.Fatalf("second real invalidation fatal = %v, want resnapshot storm", second)
 	}
 }
