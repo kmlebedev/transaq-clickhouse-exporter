@@ -691,6 +691,53 @@ func TestOrderbookLiveSessionChangeEscalatesWithoutSnapshot(t *testing.T) {
 		t.Fatalf("snapshots = %#v, must not accept new live session frame", snaps)
 	}
 }
+func TestOrderbookRQuotesDeletionOfAbsentLevelIsIdempotent(t *testing.T) {
+	fake := newObFakeConn()
+	useObFakeConn(t, fake)
+	writer := newOrderbookWriter(obOptions(time.Hour))
+	if err := writer.Push(obEvent(obSession1, 1, "TQCB", "BOND1",
+		obBid(99, 1, ""), obAsk(101, 1, ""))); err != nil {
+		t.Fatal(err)
+	}
+	// Live prod ALL pool: an R_QUOTES delta deletes a source-less level that
+	// was outside the 20-level initial snapshot (or coalesced add+delete).
+	if err := writer.Push(obEvent(obSession1, 2, "TQCB", "BOND1",
+		obBid(99, 3, ""), obDeleteBid(100.04, ""))); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Push(obEvent(obSession1, 3, "TQCB", "BOND1",
+		obAsk(101.5, 2, ""))); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatalf("Close must tolerate absent source-less deletion: %v", err)
+	}
+	gapFound, rawDeleteFound := false, false
+	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
+		if row[9] == "gap" {
+			gapFound = true
+		}
+		if row[5].(uint64) == 2 && row[9] == "delta" && row[10] == "bid" &&
+			row[11].(float64) == 100.04 && row[12].(int64) == -1 && row[15] == "" {
+			rawDeleteFound = true
+		}
+	}
+	if gapFound || !rawDeleteFound {
+		t.Fatalf("gap=%v rawDelete=%v rows=%#v", gapFound, rawDeleteFound, fake.rowsFor(ChOrderbookEventsInsertQuery))
+	}
+	snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
+	if len(snaps) != 2 {
+		t.Fatalf("snapshots = %d, want initial + trailing close snapshot: %#v", len(snaps), snaps)
+	}
+	last := snaps[len(snaps)-1]
+	askPx := last[11].([]float64)
+	askQty := last[12].([]int64)
+	if last[13] != "ok" || len(last[9].([]float64)) != 1 || last[9].([]float64)[0] != 99 ||
+		last[10].([]int64)[0] != 3 || len(askPx) != 2 || askPx[1] != 101.5 || askQty[1] != 2 {
+		t.Fatalf("final book snapshot = %#v", last)
+	}
+}
+
 func TestOrderbookInapplicableDeletionEscalatesAndRejectsQueuedDelta(t *testing.T) {
 	fake := newObFakeConn()
 	useObFakeConn(t, fake)

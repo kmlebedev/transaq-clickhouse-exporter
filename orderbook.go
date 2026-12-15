@@ -190,6 +190,13 @@ func (b *orderbook) applyDelta(levels []QuoteLevel) error {
 					target = next.asks
 				}
 				if _, ok := target[key]; !ok {
+					if level.Source == "" {
+						// R_QUOTES snapshots are depth-limited (live prod: 20 levels
+						// per side) and the server may send a deletion for a level
+						// outside that view. Deleting an absent normal level is
+						// idempotent; keep the raw row without invalidating the book.
+						continue
+					}
 					return fmt.Errorf("level %d: %w: %s level price=%v source=%q not found", i, errOrderbookInapplicableDeletion, side.label, level.Price, level.Source)
 				}
 				delete(target, key)
