@@ -11,41 +11,61 @@ import (
 const (
 	tradeBatchSize     = 1000
 	tradeFlushInterval = 500 * time.Millisecond
+	// The legacy transaq_quotes sink receives one row per level of every
+	// R_QUOTES frame (~800 rows/s with the full bond L2 pool), so it is batched
+	// like trades instead of one INSERT per frame.
+	quoteBatchSize     = 5000
+	quoteFlushInterval = 500 * time.Millisecond
 	dispatcherBuffer   = 256
 	positionQueueSize  = 64
 	positionSubTimeout = 30 * time.Second
 	finalFlushTimeout  = 10 * time.Second
 )
 
-// tradeBatcher collects individual native trades into ClickHouse batches: the
-// native client delivers one trade per event, and one insert per trade would be
-// both slow and hard on the server.
-type tradeBatcher struct {
-	ctx     context.Context
-	stop    chan struct{}
-	done    chan struct{}
-	once    sync.Once
-	mu      sync.Mutex
-	queue   []tradeRow
-	wake    chan struct{}
-	flush   time.Duration
-	latency *latencyTracer
+// rowBatcher collects rows into ClickHouse batches: providers deliver one
+// trade or one order-book frame per event, and one insert per event would be
+// both slow and hard on the server (a new part per insert). Write never blocks
+// on ClickHouse; rows are flushed when a full batch is ready and on every tick.
+type rowBatcher[R any] struct {
+	name     string
+	ctx      context.Context
+	stop     chan struct{}
+	done     chan struct{}
+	once     sync.Once
+	mu       sync.Mutex
+	queue    []R
+	wake     chan struct{}
+	flush    time.Duration
+	size     int
+	nextWarn int
+	insert   func(context.Context, []R) error
+	inserted func([]R, time.Time)
+	tick     func(time.Time)
 }
 
-func newTradeBatcher(ctx context.Context, flush time.Duration, latency *latencyTracer) *tradeBatcher {
-	batcher := &tradeBatcher{
-		ctx:     ctx,
-		stop:    make(chan struct{}),
-		done:    make(chan struct{}),
-		wake:    make(chan struct{}, 1),
-		flush:   flush,
-		latency: latency,
+func newRowBatcher[R any](ctx context.Context, name string, size int, flush time.Duration,
+	insert func(context.Context, []R) error, inserted func([]R, time.Time), tick func(time.Time)) *rowBatcher[R] {
+	batcher := &rowBatcher[R]{
+		name:     name,
+		ctx:      ctx,
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
+		wake:     make(chan struct{}, 1),
+		flush:    flush,
+		size:     size,
+		nextWarn: 10 * size,
+		insert:   insert,
+		inserted: inserted,
+		tick:     tick,
 	}
 	go batcher.run()
 	return batcher
 }
 
-func (b *tradeBatcher) Write(event TradeEvent) {
+func (b *rowBatcher[R]) Write(rows ...R) {
+	if len(rows) == 0 {
+		return
+	}
 	b.mu.Lock()
 	select {
 	case <-b.stop:
@@ -53,19 +73,23 @@ func (b *tradeBatcher) Write(event TradeEvent) {
 		return
 	default:
 	}
-	row := tradeRowFromEvent(event)
-	if row.EnqueuedAt.IsZero() {
-		row.EnqueuedAt = time.Now()
+	b.queue = append(b.queue, rows...)
+	full := len(b.queue) >= b.size
+	if len(b.queue) >= b.nextWarn {
+		log.Warnf("TRANSAQ %s batch queue reached %d rows", b.name, len(b.queue))
+		b.nextWarn *= 2
 	}
-	b.queue = append(b.queue, row)
 	b.mu.Unlock()
+	if !full {
+		return
+	}
 	select {
 	case b.wake <- struct{}{}:
 	default:
 	}
 }
 
-func (b *tradeBatcher) run() {
+func (b *rowBatcher[R]) run() {
 	defer close(b.done)
 	ticker := time.NewTicker(b.flush)
 	defer ticker.Stop()
@@ -81,71 +105,94 @@ func (b *tradeBatcher) run() {
 			b.flushBatch()
 		case now := <-ticker.C:
 			b.flushPending(b.ctx)
-			b.latency.Flush(now)
+			if b.tick != nil {
+				b.tick(now)
+			}
 		}
 	}
 }
 
-func (b *tradeBatcher) flushBatch() {
+func (b *rowBatcher[R]) flushBatch() {
 	for {
 		b.mu.Lock()
-		if len(b.queue) < tradeBatchSize {
+		if len(b.queue) < b.size {
 			b.mu.Unlock()
 			return
 		}
-		rows := b.takeLocked(tradeBatchSize)
+		rows := b.takeLocked(b.size)
 		b.mu.Unlock()
-		insertCtx, cancel := context.WithTimeout(b.ctx, finalFlushTimeout)
-		err := insertTradeRows(insertCtx, rows)
-		cancel()
-		if err != nil && b.ctx.Err() == nil {
-			log.Errorf("Insert TRANSAQ trades: %v", err)
-		}
-		if err == nil {
-			b.latency.Observe(rows, time.Now())
-		}
+		b.send(b.ctx, rows, "Insert")
 	}
 }
 
-func (b *tradeBatcher) flushPending(ctx context.Context) {
+func (b *rowBatcher[R]) flushPending(ctx context.Context) {
 	for {
 		b.mu.Lock()
-		rows := b.takeLocked(tradeBatchSize)
+		rows := b.takeLocked(b.size)
 		b.mu.Unlock()
 		if len(rows) == 0 {
 			return
 		}
-		insertCtx, cancel := context.WithTimeout(ctx, finalFlushTimeout)
-		err := insertTradeRows(insertCtx, rows)
-		cancel()
-		if err != nil {
-			log.Errorf("Flush TRANSAQ trades: %v", err)
-		} else {
-			b.latency.Observe(rows, time.Now())
-		}
+		b.send(ctx, rows, "Flush")
 	}
 }
 
-func (b *tradeBatcher) takeLocked(limit int) []tradeRow {
+func (b *rowBatcher[R]) send(ctx context.Context, rows []R, verb string) {
+	insertCtx, cancel := context.WithTimeout(ctx, finalFlushTimeout)
+	err := b.insert(insertCtx, rows)
+	cancel()
+	if err != nil {
+		if ctx.Err() == nil {
+			log.Errorf("%s TRANSAQ %s: %v", verb, b.name, err)
+		}
+		return
+	}
+	if b.inserted != nil {
+		b.inserted(rows, time.Now())
+	}
+}
+
+// takeLocked moves up to limit rows out of the queue. A fully drained queue
+// keeps its backing array, so a steady stream does not reallocate per flush.
+func (b *rowBatcher[R]) takeLocked(limit int) []R {
 	if len(b.queue) == 0 {
 		return nil
 	}
 	if limit > len(b.queue) {
 		limit = len(b.queue)
 	}
-	rows := make([]tradeRow, limit)
+	rows := make([]R, limit)
 	copy(rows, b.queue[:limit])
-	var zero tradeRow
-	for i := 0; i < limit; i++ {
-		b.queue[i] = zero
-	}
-	b.queue = b.queue[limit:]
+	rest := copy(b.queue, b.queue[limit:])
+	clear(b.queue[rest:])
+	b.queue = b.queue[:rest]
 	return rows
 }
 
-func (b *tradeBatcher) Close() {
+func (b *rowBatcher[R]) Close() {
 	b.once.Do(func() { close(b.stop) })
 	<-b.done
+}
+
+// tradeBatcher batches native trades and feeds the optional latency tracer.
+type tradeBatcher struct {
+	*rowBatcher[tradeRow]
+	latency *latencyTracer
+}
+
+func newTradeBatcher(ctx context.Context, flush time.Duration, latency *latencyTracer) *tradeBatcher {
+	return &tradeBatcher{
+		rowBatcher: newRowBatcher(ctx, "trades", tradeBatchSize, flush, insertTradeRows, latency.Observe, latency.Flush),
+		latency:    latency,
+	}
+}
+
+func (b *tradeBatcher) Write(event TradeEvent) {
+	row := tradeRowFromEvent(event)
+	if row.EnqueuedAt.IsZero() {
+		row.EnqueuedAt = time.Now()
+	}
+	b.rowBatcher.Write(row)
 }
 
 // eventDispatcher owns the per-session ClickHouse writers. Provider events are
@@ -156,7 +203,7 @@ type eventDispatcher struct {
 	wg         sync.WaitGroup
 	cfg        exportConfig
 	trades     *tradeBatcher
-	quotes     chan QuotesEvent
+	quotes     *rowBatcher[quoteRow]
 	quotations chan QuotationEvent
 	candles    chan CandlesEvent
 	positions  *positionSubscriber
@@ -184,23 +231,24 @@ func newEventDispatcherWithBreaker(parent context.Context, cfg exportConfig, sub
 		cancel:     cancel,
 		cfg:        cfg,
 		trades:     newTradeBatcher(ctx, tradeFlushInterval, latency),
-		quotes:     make(chan QuotesEvent, dispatcherBuffer),
+		quotes:     newRowBatcher(ctx, "quotes", quoteBatchSize, quoteFlushInterval, insertQuoteRows, nil, nil),
 		quotations: make(chan QuotationEvent, dispatcherBuffer),
 		candles:    make(chan CandlesEvent, dispatcherBuffer),
 	}
-	settings := orderbookSettingsFromEnv()
-	opts := orderbookWriterOptions{
-		BatchSize:        settings.BatchSize,
-		FlushEvery:       settings.FlushEvery,
-		SnapshotEvery:    settings.SnapshotEvery,
-		OrderbookEnabled: orderbookEnabled(cfg),
-		OnFatal:          dispatcher.handleOrderbookFatal,
-		Breaker:          breaker,
+	// The L2 writer (its goroutine, flush ticker and buffers) exists only when
+	// the orderbook feed is configured; Handle never routes events to it
+	// otherwise.
+	if orderbookEnabled(cfg) {
+		settings := orderbookSettingsFromEnv()
+		dispatcher.orderbook = newOrderbookWriter(orderbookWriterOptions{
+			BatchSize:        settings.BatchSize,
+			FlushEvery:       settings.FlushEvery,
+			SnapshotEvery:    settings.SnapshotEvery,
+			OrderbookEnabled: true,
+			OnFatal:          dispatcher.handleOrderbookFatal,
+			Breaker:          breaker,
+		})
 	}
-	dispatcher.orderbook = newOrderbookWriter(opts)
-	startQueuedWorker(ctx, &dispatcher.wg, "quotes", dispatcher.quotes, func(ctx context.Context, event QuotesEvent) error {
-		return insertQuoteRows(ctx, quoteRowsFromEvent(event))
-	})
 	aggregator := newQuotationAggregator()
 	startQueuedWorker(ctx, &dispatcher.wg, "quotations", dispatcher.quotations, func(ctx context.Context, event QuotationEvent) error {
 		return insertCandleRows(ctx, aggregator.Apply(event, time.Now()))
@@ -247,8 +295,8 @@ func (d *eventDispatcher) Handle(event Event) error {
 	case TradeEvent:
 		d.trades.Write(event)
 	case QuotesEvent:
-		d.sendQuotes(event)
-		if d.orderbook != nil && orderbookEnabled(d.cfg) {
+		d.quotes.Write(quoteRowsFromEvent(event)...)
+		if d.orderbook != nil {
 			if err := d.orderbook.Push(event); err != nil {
 				return err
 			}
@@ -269,7 +317,7 @@ func (d *eventDispatcher) Handle(event Event) error {
 		log.Debugf("secInfoUpd %s", event.Symbol)
 	case StatusEvent:
 		logStatusEvent(event)
-		if d.orderbook != nil && orderbookEnabled(d.cfg) {
+		if d.orderbook != nil {
 			if err := d.orderbook.Push(event); err != nil {
 				return err
 			}
@@ -280,13 +328,6 @@ func (d *eventDispatcher) Handle(event Event) error {
 		log.Debugf("TRANSAQ event %T ignored", event)
 	}
 	return nil
-}
-
-func (d *eventDispatcher) sendQuotes(event QuotesEvent) {
-	select {
-	case d.quotes <- event:
-	case <-d.ctx.Done():
-	}
 }
 
 func (d *eventDispatcher) sendQuotations(event QuotationEvent) {
@@ -319,6 +360,7 @@ func (d *eventDispatcher) Close() error {
 	}
 	d.wg.Wait()
 	d.trades.Close()
+	d.quotes.Close()
 	d.trades.latency.FlushAll()
 	if d.orderbook != nil {
 		return d.orderbook.Close()

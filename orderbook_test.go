@@ -329,7 +329,10 @@ func TestOrderbookDDLAndSettings(t *testing.T) {
 		{orderbookEventsDDL, "PARTITION BY toYYYYMMDD(observed_at)"},
 		{orderbookEventsDDL, "ORDER BY (board, sec_code, observed_at, session_id, seq, side, price)"},
 		{orderbookEventsDDL, "TTL observed_at + INTERVAL 90 DAY"},
-		{orderbookEventsDDL, "SETTINGS non_replicated_deduplication_window = 1000"},
+		{orderbookEventsDDL, "SETTINGS non_replicated_deduplication_window = 1000, ttl_only_drop_parts = 1"},
+		{orderbookEventsDDL, "observed_at DateTime64(3,'UTC') CODEC(DoubleDelta, ZSTD(1))"},
+		{orderbookEventsDDL, "seq UInt64 CODEC(Delta, ZSTD(1))"},
+		{orderbookEventsDDL, "qty Int64 CODEC(T64, ZSTD(1))"},
 		{orderbookSnapshotsDDL, "CREATE TABLE IF NOT EXISTS transaq_orderbook_snapshots"},
 		{orderbookSnapshotsDDL, "source_seq UInt64"},
 		{orderbookSnapshotsDDL, "bid_px Array(Float64)"},
@@ -341,7 +344,8 @@ func TestOrderbookDDLAndSettings(t *testing.T) {
 		{orderbookSnapshotsDDL, "CODEC(ZSTD(3))"},
 		{orderbookSnapshotsDDL, "ORDER BY (board, sec_code, observed_at, session_id, source_seq)"},
 		{orderbookSnapshotsDDL, "TTL observed_at + INTERVAL 400 DAY"},
-		{orderbookSnapshotsDDL, "SETTINGS non_replicated_deduplication_window = 1000"},
+		{orderbookSnapshotsDDL, "SETTINGS non_replicated_deduplication_window = 1000, ttl_only_drop_parts = 1"},
+		{orderbookSnapshotsDDL, "source_seq UInt64 CODEC(Delta, ZSTD(1))"},
 	} {
 		if !strings.Contains(want.ddl, want.substr) {
 			t.Fatalf("DDL missing %q:\n%s", want.substr, want.ddl)
@@ -370,7 +374,7 @@ func TestOrderbookDDLAndSettings(t *testing.T) {
 	t.Setenv(EnvOrderbookFlushMS, "")
 	t.Setenv(EnvOrderbookSnapshotMS, "")
 	settings := orderbookSettingsFromEnv()
-	if settings.BatchSize != 1000 || settings.FlushEvery != 500*time.Millisecond || settings.SnapshotEvery != time.Second {
+	if settings.BatchSize != 5000 || settings.FlushEvery != time.Second || settings.SnapshotEvery != time.Second {
 		t.Fatalf("default orderbook settings = %+v", settings)
 	}
 	t.Setenv(EnvOrderbookBatchSize, "17")
@@ -2069,5 +2073,121 @@ func TestOrderbookSupervisedReconnectAfterDuplicateOrLateSeq(t *testing.T) {
 				t.Fatalf("snapshots = %#v, want initial + new supervised snapshot", snaps)
 			}
 		})
+	}
+}
+
+func TestOrderbookApplyDeltaRollsBackOnError(t *testing.T) {
+	book := newOrderbook()
+	if err := book.applySnapshot([]QuoteLevel{
+		obBid(99, 1, ""), obBid(98, 2, "MMBR"), obAsk(101, 3, ""),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	before := fmt.Sprint(book.snapshotArrays())
+	// Upsert, delete and add precede the failing level: all must be undone.
+	err := book.applyDelta([]QuoteLevel{
+		obBid(99, 7, ""),
+		obDeleteBid(98, "MMBR"),
+		obAsk(102, 4, ""),
+		obAsk(101, 9, ""),
+		obDeleteAsk(103, "AMBOOK"),
+	})
+	if !errors.Is(err, errOrderbookInapplicableDeletion) {
+		t.Fatalf("err = %v, want inapplicable deletion", err)
+	}
+	if after := fmt.Sprint(book.snapshotArrays()); after != before {
+		t.Fatalf("book after rejected delta = %s, want unchanged %s", after, before)
+	}
+}
+
+func TestOrderbookRejectedDeltaDoesNotLeakIntoTrailingSnapshot(t *testing.T) {
+	fake := newObFakeConn()
+	useObFakeConn(t, fake)
+	writer := newOrderbookWriter(obOptions(time.Hour))
+	pushAll := []QuotesEvent{
+		obEvent(obSession1, 1, "TQCB", "BOND1", obBid(99, 1, ""), obAsk(101, 1, "")),
+		obEvent(obSession1, 2, "TQCB", "BOND1", obBid(99, 2, "")),
+		// The book could apply this frame (absent source-less deletion is
+		// idempotent), but its raw yield is not representable: the frame is
+		// rejected and must not change the trailing snapshot.
+		obEvent(obSession1, 3, "TQCB", "BOND1", obBid(99, 5, ""),
+			QuoteLevel{Price: 98, Buy: -1, Yield: math.MaxInt32 + 1, YieldValid: true}),
+	}
+	for _, event := range pushAll {
+		if err := writer.Push(event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitForOb(t, time.Second, "rejected frame escalation", func() bool { return writer.Err() != nil })
+	_ = writer.Close()
+	snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
+	if len(snaps) != 2 {
+		t.Fatalf("snapshots = %d, want initial + trailing before gap: %#v", len(snaps), snaps)
+	}
+	trailing := snaps[1]
+	if qty := trailing[10].([]int64); len(qty) != 1 || qty[0] != 2 || trailing[8].(uint64) != 2 {
+		t.Fatalf("trailing snapshot = %#v, want bid qty 2 at source_seq 2", trailing)
+	}
+}
+
+func TestOrderbookTrailingSnapshotNotStarvedByBusySymbol(t *testing.T) {
+	fake := newObFakeConn()
+	useObFakeConn(t, fake)
+	opts := obOptions(40 * time.Millisecond)
+	opts.FlushEvery = 5 * time.Millisecond
+	writer := newOrderbookWriter(opts)
+	seq := uint64(0)
+	push := func(code string, levels ...QuoteLevel) {
+		t.Helper()
+		seq++
+		if err := writer.Push(obEvent(obSession1, seq, "TQCB", code, levels...)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	push("QUIET", obBid(99, 1, ""), obAsk(101, 1, ""))
+	push("BUSY", obBid(50, 1, ""), obAsk(51, 1, ""))
+	push("QUIET", obBid(99, 2, "")) // dirty, then silent
+	quietTrailing := func() bool {
+		for _, row := range fake.rowsFor(ChOrderbookSnapshotsInsertQuery) {
+			if row[6] == "QUIET" && row[8].(uint64) == 3 {
+				return true
+			}
+		}
+		return false
+	}
+	deadline := time.Now().Add(400 * time.Millisecond)
+	for !quietTrailing() && time.Now().Before(deadline) {
+		push("BUSY", obBid(50, int64(seq), ""))
+		time.Sleep(2 * time.Millisecond)
+	}
+	starved := !quietTrailing()
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if starved {
+		t.Fatal("trailing snapshot of a quiet book was starved by a busy symbol")
+	}
+}
+
+func TestOrderbookTrailingGranularity(t *testing.T) {
+	for _, tc := range []struct{ every, want time.Duration }{
+		{time.Millisecond, time.Millisecond},
+		{40 * time.Millisecond, 4 * time.Millisecond},
+		{time.Second, 100 * time.Millisecond},
+		{time.Minute, 100 * time.Millisecond},
+	} {
+		if got := trailingGranularity(tc.every); got != tc.want {
+			t.Fatalf("trailingGranularity(%s) = %s, want %s", tc.every, got, tc.want)
+		}
+	}
+}
+
+func TestEventDispatcherOrderbookDisabledHasNoWriter(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dispatcher := newEventDispatcher(ctx, exportConfig{}, nil, nil)
+	defer dispatcher.Close()
+	if dispatcher.orderbook != nil {
+		t.Fatal("orderbook writer must not run when L2 is disabled")
 	}
 }

@@ -143,21 +143,44 @@ func (b *orderbook) applySnapshot(levels []QuoteLevel) error {
 	return nil
 }
 
-// applyDelta upserts levels and applies source-aware deletions atomically: on
-// any error the book is left untrusted and the caller invalidates it.
-func (b *orderbook) applyDelta(levels []QuoteLevel) error {
+// orderbookUndo records the previous state of one level touched by a delta.
+type orderbookUndo struct {
+	side    map[priceSourceKey]orderbookLevelValue
+	key     priceSourceKey
+	prev    orderbookLevelValue
+	existed bool
+}
+
+// applyDelta upserts levels and applies source-aware deletions atomically. It
+// mutates the book in place and keeps an undo journal of the touched levels
+// only: on any error the book is restored exactly, so a trailing snapshot of a
+// rejected frame never contains its partial changes. This avoids cloning the
+// whole book (two maps) for every frame.
+func (b *orderbook) applyDelta(levels []QuoteLevel) (err error) {
 	if b.bids == nil {
 		b.bids = make(map[priceSourceKey]orderbookLevelValue)
 	}
 	if b.asks == nil {
 		b.asks = make(map[priceSourceKey]orderbookLevelValue)
 	}
-	next := newOrderbook()
-	for key, value := range b.bids {
-		next.bids[key] = value
-	}
-	for key, value := range b.asks {
-		next.asks[key] = value
+	var undo []orderbookUndo
+	defer func() {
+		if err == nil {
+			return
+		}
+		for i := len(undo) - 1; i >= 0; i-- {
+			u := undo[i]
+			if u.existed {
+				u.side[u.key] = u.prev
+			} else {
+				delete(u.side, u.key)
+			}
+		}
+	}()
+	touch := func(side map[priceSourceKey]orderbookLevelValue, key priceSourceKey) (orderbookLevelValue, bool) {
+		prev, existed := side[key]
+		undo = append(undo, orderbookUndo{side: side, key: key, prev: prev, existed: existed})
+		return prev, existed
 	}
 	for i, level := range levels {
 		if level.Buy == 0 && level.Sell == 0 {
@@ -167,13 +190,13 @@ func (b *orderbook) applyDelta(levels []QuoteLevel) error {
 			return fmt.Errorf("level %d: %w", i, err)
 		}
 		key := priceSourceKey{Price: level.Price, Source: level.Source}
-		for _, side := range []struct {
-			bid   bool
-			qty   int64
-			label string
+		for _, side := range [2]struct {
+			target map[priceSourceKey]orderbookLevelValue
+			qty    int64
+			label  string
 		}{
-			{bid: true, qty: level.Buy, label: OrderbookSideBid},
-			{bid: false, qty: level.Sell, label: OrderbookSideAsk},
+			{target: b.bids, qty: level.Buy, label: OrderbookSideBid},
+			{target: b.asks, qty: level.Sell, label: OrderbookSideAsk},
 		} {
 			if side.qty == 0 {
 				continue
@@ -185,11 +208,7 @@ func (b *orderbook) applyDelta(levels []QuoteLevel) error {
 				if level.Price <= 0 {
 					return fmt.Errorf("level %d: %w: %s deletion price %v", i, errOrderbookDeletionPriceMissing, side.label, level.Price)
 				}
-				target := next.bids
-				if !side.bid {
-					target = next.asks
-				}
-				if _, ok := target[key]; !ok {
+				if _, ok := side.target[key]; !ok {
 					if level.Source == "" {
 						// R_QUOTES snapshots are depth-limited (live prod: 20 levels
 						// per side) and the server may send a deletion for a level
@@ -199,46 +218,51 @@ func (b *orderbook) applyDelta(levels []QuoteLevel) error {
 					}
 					return fmt.Errorf("level %d: %w: %s level price=%v source=%q not found", i, errOrderbookInapplicableDeletion, side.label, level.Price, level.Source)
 				}
-				delete(target, key)
+				touch(side.target, key)
+				delete(side.target, key)
 				continue
 			}
 			yield, err := quoteYieldPtr(level)
 			if err != nil {
 				return fmt.Errorf("level %d: %w", i, err)
 			}
-			value := orderbookLevelValue{Qty: side.qty, Yield: yield}
-			if side.bid {
-				next.bids[key] = value
-			} else {
-				next.asks[key] = value
-			}
+			touch(side.target, key)
+			side.target[key] = orderbookLevelValue{Qty: side.qty, Yield: yield}
 		}
 	}
-	b.bids, b.asks = next.bids, next.asks
 	return nil
 }
 
-func aggregateOrderbookSide(levels map[priceSourceKey]orderbookLevelValue) ([]float64, []int64) {
-	if len(levels) == 0 {
-		return []float64{}, []int64{}
-	}
-	totals := make(map[float64]int64, len(levels))
+type orderbookPriceQty struct {
+	price float64
+	qty   int64
+}
+
+// aggregateOrderbookSide sums source levels per price and returns the side
+// sorted by price (descending for bids, ascending for asks). It sorts a flat
+// slice instead of building a per-snapshot price map.
+func aggregateOrderbookSide(levels map[priceSourceKey]orderbookLevelValue, descending bool) ([]float64, []int64) {
+	items := make([]orderbookPriceQty, 0, len(levels))
 	for key, level := range levels {
-		if level.Qty <= 0 {
+		if level.Qty > 0 {
+			items = append(items, orderbookPriceQty{price: key.Price, qty: level.Qty})
+		}
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if descending {
+			return items[i].price > items[j].price
+		}
+		return items[i].price < items[j].price
+	})
+	prices := make([]float64, 0, len(items))
+	qtys := make([]int64, 0, len(items))
+	for _, item := range items {
+		if n := len(prices); n > 0 && prices[n-1] == item.price {
+			qtys[n-1] += item.qty
 			continue
 		}
-		totals[key.Price] += level.Qty
-	}
-	prices := make([]float64, 0, len(totals))
-	for price, qty := range totals {
-		if qty > 0 {
-			prices = append(prices, price)
-		}
-	}
-	sort.Float64s(prices)
-	qtys := make([]int64, len(prices))
-	for i, price := range prices {
-		qtys[i] = totals[price]
+		prices = append(prices, item.price)
+		qtys = append(qtys, item.qty)
 	}
 	return prices, qtys
 }
@@ -247,13 +271,9 @@ func aggregateOrderbookSide(levels map[priceSourceKey]orderbookLevelValue) ([]fl
 // current book. Empty, one-sided and crossed/locked books are preserved with a
 // quality reason instead of producing a zero spread.
 func (b *orderbook) snapshotArrays() (bidPx []float64, bidQty []int64, askPx []float64, askQty []int64, quality, reason string) {
-	bidPx, bidQty = aggregateOrderbookSide(b.bids)
-	askPx, askQty = aggregateOrderbookSide(b.asks)
 	// Bids are sorted descending, asks ascending.
-	for i, j := 0, len(bidPx)-1; i < j; i, j = i+1, j-1 {
-		bidPx[i], bidPx[j] = bidPx[j], bidPx[i]
-		bidQty[i], bidQty[j] = bidQty[j], bidQty[i]
-	}
+	bidPx, bidQty = aggregateOrderbookSide(b.bids, true)
+	askPx, askQty = aggregateOrderbookSide(b.asks, false)
 	switch {
 	case len(bidPx) == 0 && len(askPx) == 0:
 		return bidPx, bidQty, askPx, askQty, orderbookQualityEmpty, "empty_book"

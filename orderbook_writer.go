@@ -22,8 +22,11 @@ const (
 	EnvOrderbookInvalidThreshold = "EXPORT_ORDERBOOK_INVALID_THRESHOLD"
 	EnvOrderbookInvalidWindowMS  = "EXPORT_ORDERBOOK_INVALID_WINDOW_MS"
 
-	defaultOrderbookBatchSize        = 1000
-	defaultOrderbookFlushMS          = 500
+	// Each INSERT creates a MergeTree part per partition: 1 s / 5000 rows keeps
+	// the two L2 tables at about one part per second each under the full bond
+	// pool (~800 raw rows/s) and well below that for small symbol lists.
+	defaultOrderbookBatchSize        = 5000
+	defaultOrderbookFlushMS          = 1000
 	defaultOrderbookSnapshotMS       = 1000
 	defaultOrderbookInvalidThreshold = 5
 	defaultOrderbookInvalidWindowMS  = 60000
@@ -257,8 +260,11 @@ type orderbookWriter struct {
 	err           error
 	fatal         bool
 
-	seenQuotes   bool
-	books        map[bookKey]*orderbookBook
+	seenQuotes bool
+	books      map[bookKey]*orderbookBook
+	// dirtyBooks is the subset of books with state newer than their last
+	// snapshot; the trailing timer only scans this set, not every book.
+	dirtyBooks   map[bookKey]*orderbookBook
 	lastSeq      map[string]uint64
 	eventRows    []orderbookEventRow
 	snapshotRows []orderbookSnapshotRow
@@ -299,6 +305,7 @@ func newOrderbookWriter(opts orderbookWriterOptions) *orderbookWriter {
 		stop:          make(chan struct{}),
 		done:          make(chan struct{}),
 		books:         make(map[bookKey]*orderbookBook),
+		dirtyBooks:    make(map[bookKey]*orderbookBook),
 		lastSeq:       make(map[string]uint64),
 	}
 	go writer.run()
@@ -428,37 +435,56 @@ func (w *orderbookWriter) run() {
 	flushTicker := time.NewTicker(w.opts.FlushEvery)
 	defer flushTicker.Stop()
 
-	var trailingTimer *time.Timer
-	var trailingC <-chan time.Time
+	// The trailing timer is coalesced: it is never pushed later by new events
+	// (no starvation under a steady stream) and, after it fires, the next fire
+	// is at least trailingGranularity away, so staggered per-book deadlines of
+	// thousands of quiet books are emitted in groups instead of one wakeup each.
+	granularity := trailingGranularity(w.opts.SnapshotEvery)
+	var (
+		trailingTimer *time.Timer
+		trailingC     <-chan time.Time
+		trailingAt    time.Time
+		notBefore     time.Time
+	)
 	defer func() {
 		if trailingTimer != nil {
 			trailingTimer.Stop()
 		}
 	}()
-	resetTrailing := func() {
-		delay, ok := w.nextTrailingDelay(w.now())
-		if !ok {
-			if trailingTimer != nil && !trailingTimer.Stop() {
-				select {
-				case <-trailingTimer.C:
-				default:
-				}
+	stopTrailing := func() {
+		if trailingTimer != nil && !trailingTimer.Stop() {
+			select {
+			case <-trailingTimer.C:
+			default:
 			}
-			trailingC = nil
+		}
+		trailingC = nil
+		trailingAt = time.Time{}
+	}
+	scheduleTrailing := func() {
+		next, ok := w.nextTrailingDeadline()
+		if !ok {
+			stopTrailing()
 			return
+		}
+		if next.Before(notBefore) {
+			next = notBefore
+		}
+		if trailingC != nil && !trailingAt.After(next) {
+			return
+		}
+		stopTrailing()
+		delay := next.Sub(w.now())
+		if delay < 0 {
+			delay = 0
 		}
 		if trailingTimer == nil {
 			trailingTimer = time.NewTimer(delay)
 		} else {
-			if !trailingTimer.Stop() {
-				select {
-				case <-trailingTimer.C:
-				default:
-				}
-			}
 			trailingTimer.Reset(delay)
 		}
 		trailingC = trailingTimer.C
+		trailingAt = next
 	}
 
 	for {
@@ -467,7 +493,7 @@ func (w *orderbookWriter) run() {
 			if w.drainQueue() {
 				return
 			}
-			resetTrailing()
+			scheduleTrailing()
 		case <-w.stop:
 			w.drainQueue()
 			if w.isFatal() {
@@ -491,14 +517,18 @@ func (w *orderbookWriter) run() {
 				return
 			}
 		case <-trailingC:
+			trailingC = nil
+			trailingAt = time.Time{}
 			if w.isFatal() {
 				return
 			}
-			if err := w.emitDueSnapshots(w.now()); err != nil {
+			now := w.now()
+			notBefore = now.Add(granularity)
+			if err := w.emitDueSnapshots(now); err != nil {
 				w.handleFatal(err)
 				return
 			}
-			resetTrailing()
+			scheduleTrailing()
 		}
 	}
 }
@@ -568,16 +598,18 @@ func (w *orderbookWriter) sortedBookKeys() []bookKey {
 	for key := range w.books {
 		keys = append(keys, key)
 	}
-	sort.Slice(keys, func(i, j int) bool {
-		if keys[i].Board != keys[j].Board {
-			return keys[i].Board < keys[j].Board
-		}
-		if keys[i].SecCode != keys[j].SecCode {
-			return keys[i].SecCode < keys[j].SecCode
-		}
-		return keys[i].SessionID < keys[j].SessionID
-	})
+	sort.Slice(keys, func(i, j int) bool { return bookKeyLess(keys[i], keys[j]) })
 	return keys
+}
+
+func bookKeyLess(left, right bookKey) bool {
+	if left.Board != right.Board {
+		return left.Board < right.Board
+	}
+	if left.SecCode != right.SecCode {
+		return left.SecCode < right.SecCode
+	}
+	return left.SessionID < right.SessionID
 }
 
 func (w *orderbookWriter) processStatus(event StatusEvent, now time.Time) error {
@@ -639,9 +671,9 @@ func (w *orderbookWriter) failSessionStatus(sessionID string, meta orderbookEven
 			return err
 		}
 	}
-	for _, key := range w.sortedBookKeys() {
+	for key := range w.books {
 		if sessionID == "" || key.SessionID == sessionID {
-			delete(w.books, key)
+			w.removeBook(key)
 		}
 	}
 	if err := w.flushBuffered(true); err != nil {
@@ -698,9 +730,9 @@ func (w *orderbookWriter) failSessionChange(event QuotesEvent, meta orderbookEve
 			return err
 		}
 	}
-	for _, key := range w.sortedBookKeys() {
+	for key := range w.books {
 		if key.SessionID != event.SessionID {
-			delete(w.books, key)
+			w.removeBook(key)
 		}
 	}
 	if err := w.flushBuffered(true); err != nil {
@@ -747,6 +779,12 @@ func (w *orderbookWriter) processQuotes(event QuotesEvent) error {
 		w.books[key] = book
 	}
 	if !book.synced {
+		// Raw rows are validated before the book changes: a frame rejected by
+		// either check never alters book state.
+		rawRows, err := rawEventRows(meta, orderbookKindSnapshot, event.Levels)
+		if err != nil {
+			return w.failBook(book, meta, orderbookKindSnapshot, orderbookInvalidReason(err), event.Levels, now)
+		}
 		next := newOrderbook()
 		if err := next.applySnapshot(event.Levels); err != nil {
 			return w.failBook(book, meta, orderbookKindSnapshot, orderbookInvalidReason(err), event.Levels, now)
@@ -755,11 +793,6 @@ func (w *orderbookWriter) processQuotes(event QuotesEvent) error {
 		book.synced = true
 		book.secID = event.SecID
 		book.lastMeta = meta
-		book.dirty = false
-		rawRows, err := rawEventRows(meta, orderbookKindSnapshot, event.Levels)
-		if err != nil {
-			return w.failBook(book, meta, orderbookKindSnapshot, orderbookInvalidReason(err), event.Levels, now)
-		}
 		if err := w.appendEventRows(rawRows); err != nil {
 			return err
 		}
@@ -767,16 +800,16 @@ func (w *orderbookWriter) processQuotes(event QuotesEvent) error {
 		return w.appendBookSnapshot(book, now)
 	}
 
-	if err := book.book.applyDelta(event.Levels); err != nil {
-		return w.failBook(book, meta, orderbookKindDelta, orderbookInvalidReason(err), event.Levels, now)
-	}
 	rawRows, err := rawEventRows(meta, orderbookKindDelta, event.Levels)
 	if err != nil {
 		return w.failBook(book, meta, orderbookKindDelta, orderbookInvalidReason(err), event.Levels, now)
 	}
+	if err := book.book.applyDelta(event.Levels); err != nil {
+		return w.failBook(book, meta, orderbookKindDelta, orderbookInvalidReason(err), event.Levels, now)
+	}
 	book.secID = event.SecID
 	book.lastMeta = meta
-	book.dirty = true
+	w.markDirty(book)
 	if err := w.appendEventRows(rawRows); err != nil {
 		return err
 	}
@@ -805,7 +838,7 @@ func (w *orderbookWriter) failBook(book *orderbookBook, meta orderbookEventMeta,
 	if err := w.appendGapRow(book, meta, meta.Seq, gapReason, now); err != nil {
 		return err
 	}
-	delete(w.books, book.key)
+	w.removeBook(book.key)
 	if err := w.flushBuffered(true); err != nil {
 		return err
 	}
@@ -869,9 +902,9 @@ func (w *orderbookWriter) failSeqGap(event QuotesEvent, meta orderbookEventMeta,
 			return err
 		}
 	}
-	for _, key := range w.sortedBookKeys() {
+	for key := range w.books {
 		if key.SessionID == event.SessionID {
-			delete(w.books, key)
+			w.removeBook(key)
 		}
 	}
 	if err := w.flushBuffered(true); err != nil {
@@ -1039,6 +1072,7 @@ func (w *orderbookWriter) appendBookSnapshot(book *orderbookBook, now time.Time)
 		Reason:        reason,
 	}
 	book.dirty = false
+	delete(w.dirtyBooks, book.key)
 	book.lastSnapshotAt = now
 	w.snapshotRows = append(w.snapshotRows, row)
 	if len(w.snapshotRows) >= w.opts.BatchSize {
@@ -1052,14 +1086,15 @@ func (w *orderbookWriter) emitBookSnapshot(book *orderbookBook, now time.Time) e
 }
 
 func (w *orderbookWriter) emitDueSnapshots(now time.Time) error {
-	for _, key := range w.sortedBookKeys() {
-		book := w.books[key]
-		if book == nil || !book.synced || !book.dirty {
-			continue
+	var due []*orderbookBook
+	for _, book := range w.dirtyBooks {
+		if book.synced && now.Sub(book.lastSnapshotAt) >= w.opts.SnapshotEvery {
+			due = append(due, book)
 		}
-		if now.Sub(book.lastSnapshotAt) < w.opts.SnapshotEvery {
-			continue
-		}
+	}
+	// Deterministic row order inside a batch keeps the dedup token stable.
+	sort.Slice(due, func(i, j int) bool { return bookKeyLess(due[i].key, due[j].key) })
+	for _, book := range due {
 		if err := w.emitBookSnapshot(book, now); err != nil {
 			return err
 		}
@@ -1083,11 +1118,13 @@ func (w *orderbookWriter) forceTrailingSnapshots(now time.Time) error {
 	return nil
 }
 
-func (w *orderbookWriter) nextTrailingDelay(now time.Time) (time.Duration, bool) {
+// nextTrailingDeadline returns the earliest trailing-snapshot deadline among
+// dirty books.
+func (w *orderbookWriter) nextTrailingDeadline() (time.Time, bool) {
 	var next time.Time
 	found := false
-	for _, book := range w.books {
-		if !book.synced || !book.dirty {
+	for _, book := range w.dirtyBooks {
+		if !book.synced {
 			continue
 		}
 		deadline := book.lastSnapshotAt.Add(w.opts.SnapshotEvery)
@@ -1096,14 +1133,30 @@ func (w *orderbookWriter) nextTrailingDelay(now time.Time) (time.Duration, bool)
 			found = true
 		}
 	}
-	if !found {
-		return 0, false
+	return next, found
+}
+
+// trailingGranularity is the minimal spacing between trailing timer fires:
+// a tenth of the snapshot interval, within [1ms, 100ms].
+func trailingGranularity(snapshotEvery time.Duration) time.Duration {
+	granularity := snapshotEvery / 10
+	if granularity < time.Millisecond {
+		return time.Millisecond
 	}
-	delay := next.Sub(now)
-	if delay < 0 {
-		delay = 0
+	if granularity > 100*time.Millisecond {
+		return 100 * time.Millisecond
 	}
-	return delay, true
+	return granularity
+}
+
+func (w *orderbookWriter) markDirty(book *orderbookBook) {
+	book.dirty = true
+	w.dirtyBooks[book.key] = book
+}
+
+func (w *orderbookWriter) removeBook(key bookKey) {
+	delete(w.books, key)
+	delete(w.dirtyBooks, key)
 }
 
 func (w *orderbookWriter) flushEvents(forceAll bool) error {
@@ -1115,18 +1168,14 @@ func (w *orderbookWriter) flushEvents(forceAll bool) error {
 		if count > len(w.eventRows) {
 			count = len(w.eventRows)
 		}
-		rows := make([]orderbookEventRow, count)
-		copy(rows, w.eventRows[:count])
-		var zero orderbookEventRow
-		for i := 0; i < count; i++ {
-			w.eventRows[i] = zero
-		}
-		w.eventRows = w.eventRows[count:]
 		ctx, cancel := context.WithTimeout(w.baseCtx, w.opts.InsertTimeout)
-		err := insertOrderbookEventRows(ctx, rows)
+		err := insertOrderbookEventRows(ctx, w.eventRows[:count])
 		cancel()
+		// The sent rows leave the buffer either way (a failed insert is fatal
+		// and gap-marked); the backing array is reused for the next batch.
+		w.eventRows = shiftOrderbookRows(w.eventRows, count)
 		if err != nil {
-			return fmt.Errorf("%w: events (%d rows): %v", errOrderbookInsertFailed, len(rows), err)
+			return fmt.Errorf("%w: events (%d rows): %v", errOrderbookInsertFailed, count, err)
 		}
 	}
 	return nil
@@ -1141,21 +1190,25 @@ func (w *orderbookWriter) flushSnapshots(forceAll bool) error {
 		if count > len(w.snapshotRows) {
 			count = len(w.snapshotRows)
 		}
-		rows := make([]orderbookSnapshotRow, count)
-		copy(rows, w.snapshotRows[:count])
-		var zero orderbookSnapshotRow
-		for i := 0; i < count; i++ {
-			w.snapshotRows[i] = zero
-		}
-		w.snapshotRows = w.snapshotRows[count:]
 		ctx, cancel := context.WithTimeout(w.baseCtx, w.opts.InsertTimeout)
-		err := insertOrderbookSnapshotRows(ctx, rows)
+		err := insertOrderbookSnapshotRows(ctx, w.snapshotRows[:count])
 		cancel()
+		// The sent rows leave the buffer either way (a failed insert is fatal
+		// and gap-marked); the backing array is reused for the next batch.
+		w.snapshotRows = shiftOrderbookRows(w.snapshotRows, count)
 		if err != nil {
-			return fmt.Errorf("%w: snapshots (%d rows): %v", errOrderbookInsertFailed, len(rows), err)
+			return fmt.Errorf("%w: snapshots (%d rows): %v", errOrderbookInsertFailed, count, err)
 		}
 	}
 	return nil
+}
+
+// shiftOrderbookRows drops the first count rows in place and clears the
+// vacated tail so the reused backing array does not pin old strings/slices.
+func shiftOrderbookRows[T any](rows []T, count int) []T {
+	rest := copy(rows, rows[count:])
+	clear(rows[rest:])
+	return rows[:rest]
 }
 
 func (w *orderbookWriter) flushBuffered(forceAll bool) error {
@@ -1191,7 +1244,7 @@ func (w *orderbookWriter) attemptGapsOnInsertFailure() {
 			Side:          OrderbookSideNone,
 			Reason:        OrderbookReasonInsertFailed,
 		})
-		delete(w.books, key)
+		w.removeBook(key)
 	}
 	if len(rows) == 0 || w.baseCtx.Err() != nil {
 		return
