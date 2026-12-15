@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 
 type recordingConn struct {
 	driver.Conn
+	mu        sync.Mutex
 	query     string
 	queries   []string
 	batch     *recordingBatch
@@ -26,8 +28,10 @@ func (conn *recordingConn) AsyncInsert(
 	_ bool,
 	args ...any,
 ) error {
+	conn.mu.Lock()
 	conn.query = stringQuery
 	conn.asyncArgs = args
+	conn.mu.Unlock()
 	return nil
 }
 
@@ -36,11 +40,14 @@ func (conn *recordingConn) PrepareBatch(
 	stringQuery string,
 	_ ...driver.PrepareBatchOption,
 ) (driver.Batch, error) {
+	conn.mu.Lock()
 	conn.query = stringQuery
 	conn.queries = append(conn.queries, stringQuery)
 	conn.batch = &recordingBatch{}
 	conn.batches = append(conn.batches, conn.batch)
-	return conn.batch, nil
+	batch := conn.batch
+	conn.mu.Unlock()
+	return batch, nil
 }
 
 type recordingBatch struct {

@@ -52,6 +52,14 @@ fi
 echo "transaq_trades по доскам за 7 дней:" >&2
 query "SELECT board, count() AS trades, uniqExact(trimBoth(toString(sec_code))) AS codes, ifNull(toString(max(time)), '') AS last_trade FROM transaq_trades WHERE time >= today() - 7 GROUP BY board ORDER BY board FORMAT TabSeparated" >&2 || true
 
+echo "transaq_candles по периодам за 10 дней:" >&2
+query "SELECT period, count() AS rows, uniqExact(trimBoth(toString(sec_code))) AS codes, countIf(volume > 0) AS traded_rows, ifNull(toString(max(date)), '') AS last_date FROM transaq_candles FINAL WHERE date >= today() - 10 GROUP BY period ORDER BY period FORMAT TabSeparated" >&2 || true
+daily_enabled=$(env_value "$EXPORT_ENV" EXPORT_DAILY_HISTORY | tr '[:upper:]' '[:lower:]')
+case "$daily_enabled" in
+    true|1|yes|on|t) echo "Дневная история: включена" >&2 ;;
+    *) echo "Дневная история: выключена" >&2 ;;
+esac
+
 if [ ! -r "$universe_file" ]; then
     echo "FAIL: нет файла вселенной $universe_file" >&2
     exit 1

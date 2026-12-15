@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
@@ -95,6 +96,37 @@ func TestBuildExportPlanQuotationsAndHistory(t *testing.T) {
 	}
 	if plan.History[0].Kind.Period != 60 {
 		t.Fatalf("фильтр EXPORT_PERIOD_SECONDS не применён: %+v", plan.History[:2])
+	}
+}
+
+// Дневная история охватывает все активные бумаги досок экспорта (все
+// облигации для расчёта доходности), а не только вселенную сделок, и не
+// урезает обычную историю.
+func TestBuildExportPlanDailyHistoryCoversBoards(t *testing.T) {
+	cfg := baseExportConfig()
+	cfg.SecCodes = []string{"ALL"}
+	cfg.PeriodSeconds = []string{"60", "86400"}
+	cfg.CandleCount = 10
+	cfg.DailyHistory = true
+	cfg.DailyHistoryCnt = 3
+	cfg.AllTradesCodes = map[string]struct{}{"SBER": {}}
+
+	plan := buildExportPlan(testCatalog(), cfg)
+	var codes []string
+	for _, security := range plan.DailyHistory {
+		codes = append(codes, security.SecCode)
+	}
+	want := []string{"SBER", "GAZP", "SU26238RMFS9", "MXZ6"}
+	if !slices.Equal(codes, want) {
+		t.Fatalf("daily history = %v, want %v", codes, want)
+	}
+	if got, want := len(plan.History), 8; got != want {
+		t.Fatalf("regular history = %d, want %d: %+v", got, want, plan.History)
+	}
+
+	cfg.DailyHistory = false
+	if plan := buildExportPlan(testCatalog(), cfg); len(plan.DailyHistory) != 0 {
+		t.Fatalf("daily history without EXPORT_DAILY_HISTORY: %+v", plan.DailyHistory)
 	}
 }
 

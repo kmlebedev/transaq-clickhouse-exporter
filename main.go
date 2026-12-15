@@ -82,6 +82,20 @@ func waitForClickHouseRetry(waitCtx context.Context, delay time.Duration) error 
 func main() {
 	runCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	hup := make(chan os.Signal, 1)
+	signal.Notify(hup, syscall.SIGHUP)
+	defer signal.Stop(hup)
+	go func() {
+		for {
+			select {
+			case <-hup:
+				log.Info("SIGHUP: trigger daily history refresh")
+				triggerDailyHistory()
+			case <-runCtx.Done():
+				return
+			}
+		}
+	}()
 
 	var err error
 	connect, err = openClickHouse(runCtx)

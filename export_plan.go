@@ -13,27 +13,33 @@ import (
 // exportConfig is the parsed EXPORT_* filter set. It is transport-neutral: the
 // same plan is executed by the native and the legacy gRPC provider.
 type exportConfig struct {
-	Boards         []string
-	AllTradesAll   bool
-	AllTradesCodes map[string]struct{}
-	Positions      bool
-	SecCodes       []string
-	SecInfoAll     bool
-	SecInfoNames   []string
-	PeriodSeconds  []string
-	CandleCount    int
-	UniverseFile   string
+	Boards          []string
+	AllTradesAll    bool
+	AllTradesCodes  map[string]struct{}
+	Positions       bool
+	SecCodes        []string
+	SecInfoAll      bool
+	SecInfoNames    []string
+	PeriodSeconds   []string
+	CandleCount     int
+	UniverseFile    string
+	DailyHistory    bool
+	DailyHistoryCnt int
+	LatencyTrace    bool
 }
 
 // exportConfigFromEnv reads the filters exactly as the pre-provider code did.
 func exportConfigFromEnv() exportConfig {
 	universe := exportUniverseFromEnv()
 	cfg := exportConfig{
-		Boards:         universe.boards,
-		AllTradesAll:   universe.all,
-		AllTradesCodes: universe.codes,
-		Positions:      universe.positions,
-		CandleCount:    ExportCandleCount,
+		Boards:          universe.boards,
+		AllTradesAll:    universe.all,
+		AllTradesCodes:  universe.codes,
+		Positions:       universe.positions,
+		CandleCount:     ExportCandleCount,
+		DailyHistory:    envBool("EXPORT_DAILY_HISTORY"),
+		DailyHistoryCnt: defaultDailyHistoryCount,
+		LatencyTrace:    envBool("EXPORT_LATENCY_TRACE"),
 	}
 	if codes := os.Getenv("EXPORT_SEC_CODES"); codes != "" {
 		cfg.SecCodes = strings.Split(codes, ",")
@@ -48,7 +54,40 @@ func exportConfigFromEnv() exportConfig {
 	if count, err := strconv.Atoi(os.Getenv("EXPORT_CANDLE_COUNT")); err == nil && count > -2 {
 		cfg.CandleCount = count
 	}
+	if raw := strings.TrimSpace(os.Getenv("EXPORT_DAILY_HISTORY_COUNT")); raw != "" {
+		count, err := strconv.Atoi(raw)
+		if err == nil && count >= 2 && count <= 65535 {
+			cfg.DailyHistoryCnt = count
+		} else {
+			log.Warnf("EXPORT_DAILY_HISTORY_COUNT=%q is invalid (expected 2..65535), using default %d", raw, defaultDailyHistoryCount)
+		}
+	}
 	return cfg
+}
+
+func historyConcurrencyFromEnv() (int, error) {
+	value := strings.TrimSpace(os.Getenv("TRANSAQ_HISTORY_CONCURRENCY"))
+	if value == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < -1 {
+		return 0, fmt.Errorf("TRANSAQ_HISTORY_CONCURRENCY must be -1 or a non-negative integer, got %q", value)
+	}
+	return n, nil
+}
+
+func envBool(name string) bool {
+	value, err := strconv.ParseBool(strings.TrimSpace(os.Getenv(name)))
+	if err == nil {
+		return value
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "yes", "on", "1":
+		return true
+	default:
+		return false
+	}
 }
 
 // loadExportConfig reads the environment filters and, when EXPORT_UNIVERSE_FILE
@@ -156,6 +195,10 @@ type exportPlan struct {
 	SecInfo     []Security
 	History     []historyRequest
 	CandleCount int
+	// DailyHistory lists every active security on EXPORT_SEC_BOARDS when
+	// EXPORT_DAILY_HISTORY is on: the daily price must exist for all of them
+	// (all bonds for yield calculation), not only for the trade universe.
+	DailyHistory []Security
 }
 
 // Subscription renders the plan as the provider feed selection.
@@ -221,6 +264,9 @@ func buildExportPlan(catalog Catalog, cfg exportConfig) exportPlan {
 			continue
 		}
 		plan.Securities = append(plan.Securities, sec)
+		if cfg.DailyHistory && inBoard {
+			plan.DailyHistory = append(plan.DailyHistory, sec)
+		}
 		if !inBoard || len(cfg.SecCodes) == 0 {
 			continue
 		}

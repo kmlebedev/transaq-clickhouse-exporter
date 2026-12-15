@@ -71,6 +71,93 @@ func TestRunExporterSessionSubscribesLateCatalog(t *testing.T) {
 	}
 }
 
+type dailyLateCatalogSession struct {
+	lateCatalogSession
+	history chan HistoryRequest
+}
+
+func (s *dailyLateCatalogSession) History(_ context.Context, req HistoryRequest) ([]Candle, error) {
+	select {
+	case s.history <- req:
+	default:
+	}
+	now := currentTime().In(moscowLocation)
+	yesterday := time.Date(now.Year(), now.Month(), now.Day()-1, 0, 0, 0, 0, moscowLocation)
+	return []Candle{{Time: yesterday, Volume: 10}}, nil
+}
+
+func TestRunExporterSessionAddsLateCatalogToDailyHistory(t *testing.T) {
+	previousConnect := connect
+	connect = &recordingConn{}
+	defer func() { connect = previousConnect }()
+	previousTime := currentTime
+	fixedNow := mskDate(2026, time.December, 15).Add(12 * time.Hour)
+	currentTime = func() time.Time { return fixedNow }
+	defer func() { currentTime = previousTime }()
+
+	t.Setenv("EXPORT_SEC_BOARDS", "TQBR,FUT")
+	t.Setenv("EXPORT_ALL_TRADES", "SBER,MXZ6")
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+	t.Setenv("EXPORT_DAILY_HISTORY", "true")
+	t.Setenv("EXPORT_DAILY_HISTORY_COUNT", "3")
+
+	session := &dailyLateCatalogSession{
+		lateCatalogSession: lateCatalogSession{
+			catalogSession: catalogSession{
+				catalog: Catalog{
+					Securities: []Security{{
+						SecID: 4, Active: true, SecCode: "MXZ6", Board: "FUT", SecType: "FUT",
+					}},
+					CandleKinds: []CandleKind{{ID: 5, Period: 86400, Name: "1 день"}},
+				},
+				subscribed: make(chan Subscription, 4),
+			},
+			late: []Security{
+				{SecID: 1, Active: true, SecCode: "SBER", Board: "TQBR", SecType: "SHARE"},
+			},
+		},
+		history: make(chan HistoryRequest, 16),
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runExporterSession(ctx, session, exportConfigFromEnv()) }()
+
+	requests := make(map[string]int)
+	found := false
+	deadline := time.After(2 * time.Second)
+	for !found {
+		select {
+		case req := <-session.history:
+			requests[req.Symbol.SecCode]++
+			if req.Symbol.SecCode == "SBER" {
+				found = true
+			}
+		case <-deadline:
+			cancel()
+			<-done
+			t.Fatal("daily history did not request late catalog security SBER")
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+	for {
+		select {
+		case req := <-session.history:
+			requests[req.Symbol.SecCode]++
+		default:
+			goto drained
+		}
+	}
+drained:
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if requests["SBER"] != 1 || requests["MXZ6"] != 1 {
+		t.Fatalf("daily history requests = %v, want one SBER and one MXZ6", requests)
+	}
+}
+
 // Догруженные бумаги вне вселенной не дают пустого subscribe.
 func TestRunExporterSessionLateCatalogOutsideUniverse(t *testing.T) {
 	previousConnect := connect

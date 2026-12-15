@@ -168,6 +168,10 @@ type Candle struct {
 	Volume int64
 }
 
+func validCandleTime(value time.Time) bool {
+	return !value.IsZero() && value.Year() >= 1970
+}
+
 // QuoteLevel is one order-book level; Buy/Sell keep the -1 deletion marker.
 type QuoteLevel struct {
 	Price  float64
@@ -192,6 +196,7 @@ type TradeEvent struct {
 	BuySell      string
 	OpenInterest int32
 	Period       string
+	ReceivedAt   time.Time
 }
 
 func (TradeEvent) isEvent() {}
