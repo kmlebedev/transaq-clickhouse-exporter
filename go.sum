@@ -22,8 +22,8 @@ github.com/klauspost/compress v1.19.1 h1:VsB4HPswih7mmZ8WleSFQ75c/Ui1M4trX5oAsJn
 github.com/klauspost/compress v1.19.1/go.mod h1:cwPg85FWrGar70rWktvGQj8/hthj3wpl0PGDogxkrSQ=
 github.com/kmlebedev/txmlconnector v1.26.13-0.20261110070232-765bac3ece9e h1:sCMLekDSA8jwwqnm8u6qGtMLlWEqZKnv44CT0EftQq4=
 github.com/kmlebedev/txmlconnector v1.26.13-0.20261110070232-765bac3ece9e/go.mod h1:usv26FvC775lv5W2Ag9dBuP7lqfP3js2jPhqAx8HQq0=
-github.com/kmlebedev/txmlconnector-native v0.0.0-20261215075817-7c99f45a6363 h1:B2i/YaXKauaiN5bNUl54WQPbDQ/6bQb2DH/XHZ1XZ3g=
-github.com/kmlebedev/txmlconnector-native v0.0.0-20261215075817-7c99f45a6363/go.mod h1:i0pxhjW5x2/EbpDKlB7VfIAwEEkEPpKPGDyPTfV6eys=
+github.com/kmlebedev/txmlconnector-native v0.0.0-20261215100853-4d6115115b72 h1:5CBTrjaXWdZOFGHR7ovLuhfrDrhcDvcePryhFnooRhI=
+github.com/kmlebedev/txmlconnector-native v0.0.0-20261215100853-4d6115115b72/go.mod h1:i0pxhjW5x2/EbpDKlB7VfIAwEEkEPpKPGDyPTfV6eys=
 github.com/paulmach/orb v0.13.0 h1:r7n7mQGGF+cj/CbcivEj9J3HGK+XR+yXnvzRdq9saIw=
 github.com/paulmach/orb v0.13.0/go.mod h1:6scRWINywA2Jf05dcjOfLfxrUIMECvTSG2MVbRLxu/k=
 github.com/pierrec/lz4/v4 v4.1.27 h1:+PhzhWDrjRj89TH2sw43nE3+4+W8lSxIuQadEHZyjUk=
