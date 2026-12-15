@@ -129,6 +129,7 @@ func runExporter(ctx context.Context, provider Provider, cfg exportConfig, recon
 // after a failure. The retry delay resets after a stable session.
 func runExporterWithConfigLoader(ctx context.Context, provider Provider, load func() (exportConfig, error), reconnect reconnectConfig) error {
 	reconnect = reconnect.normalized()
+	breaker := newOrderbookStormBreaker(orderbookStormSettingsFromEnv())
 	delay := reconnect.RetryMin
 	for {
 		if ctx.Err() != nil {
@@ -152,7 +153,7 @@ func runExporterWithConfigLoader(ctx context.Context, provider Provider, load fu
 		}
 
 		started := time.Now()
-		err = runExporterSession(ctx, session, cfg)
+		err = runExporterSessionWithBreaker(ctx, session, cfg, breaker)
 		if closeErr := session.Close(); closeErr != nil {
 			log.Debugf("Close TRANSAQ %s session: %v", provider.Name(), closeErr)
 		}
@@ -161,6 +162,9 @@ func runExporterWithConfigLoader(ctx context.Context, provider Provider, load fu
 		}
 		if err == nil {
 			return nil
+		}
+		if errors.Is(err, errOrderbookResnapshotStorm) {
+			return err
 		}
 		if time.Since(started) >= reconnect.SessionStableAfter {
 			delay = reconnect.RetryMin
@@ -177,6 +181,10 @@ func runExporterWithConfigLoader(ctx context.Context, provider Provider, load fu
 // ClickHouse writers. Optional provider capabilities are used when present, so a
 // pure queue consumer (NATS) can omit the catalog, subscription and history.
 func runExporterSession(ctx context.Context, session Session, cfg exportConfig) error {
+	return runExporterSessionWithBreaker(ctx, session, cfg, newOrderbookStormBreaker(orderbookStormSettingsFromEnv()))
+}
+
+func runExporterSessionWithBreaker(ctx context.Context, session Session, cfg exportConfig, breaker *orderbookStormBreaker) error {
 	var (
 		plan          exportPlan
 		catalogSource CatalogSource
@@ -261,8 +269,7 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 	}
 	var dailyTrigger chan struct{}
 	runCtx, cancelRun := context.WithCancel(ctx)
-	dispatcher := newEventDispatcher(runCtx, cfg, subscriber, plan.Subscription().AllTrades)
-	dispatcher.SetOrderbookSymbols(plan.Subscription().Quotes)
+	dispatcher := newEventDispatcherWithBreaker(runCtx, cfg, subscriber, plan.Subscription().AllTrades, breaker)
 	dispatcher.SetOrderbookFatalHandler(func(error) { cancelRun() })
 	subscribedIDs := newSecIDSet(plan.subscribedSecIDs())
 	if hasCatalog {

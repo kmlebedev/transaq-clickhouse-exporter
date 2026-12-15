@@ -170,6 +170,10 @@ type eventDispatcher struct {
 }
 
 func newEventDispatcher(parent context.Context, cfg exportConfig, sub Subscriber, subscribed []Symbol) *eventDispatcher {
+	return newEventDispatcherWithBreaker(parent, cfg, sub, subscribed, nil)
+}
+
+func newEventDispatcherWithBreaker(parent context.Context, cfg exportConfig, sub Subscriber, subscribed []Symbol, breaker *orderbookStormBreaker) *eventDispatcher {
 	ctx, cancel := context.WithCancel(parent)
 	var latency *latencyTracer
 	if cfg.LatencyTrace {
@@ -186,20 +190,12 @@ func newEventDispatcher(parent context.Context, cfg exportConfig, sub Subscriber
 	}
 	settings := orderbookSettingsFromEnv()
 	opts := orderbookWriterOptions{
-		BatchSize:     settings.BatchSize,
-		FlushEvery:    settings.FlushEvery,
-		SnapshotEvery: settings.SnapshotEvery,
-		Symbols:       cfg.OrderbookSymbols,
-		OnFatal:       dispatcher.handleOrderbookFatal,
-	}
-	if sub != nil {
-		subscriber := sub
-		opts.Resubscribe = func(ctx context.Context, symbols []Symbol) error {
-			if len(symbols) == 0 {
-				return nil
-			}
-			return subscriber.Subscribe(ctx, Subscription{Quotes: symbols})
-		}
+		BatchSize:        settings.BatchSize,
+		FlushEvery:       settings.FlushEvery,
+		SnapshotEvery:    settings.SnapshotEvery,
+		OrderbookEnabled: orderbookEnabled(cfg),
+		OnFatal:          dispatcher.handleOrderbookFatal,
+		Breaker:          breaker,
 	}
 	dispatcher.orderbook = newOrderbookWriter(opts)
 	startQueuedWorker(ctx, &dispatcher.wg, "quotes", dispatcher.quotes, func(ctx context.Context, event QuotesEvent) error {
@@ -231,12 +227,6 @@ func (d *eventDispatcher) SetOrderbookFatalHandler(handler func(error)) {
 	d.fatalMu.Lock()
 	d.onOrderbookFatal = handler
 	d.fatalMu.Unlock()
-}
-
-func (d *eventDispatcher) SetOrderbookSymbols(symbols []Symbol) {
-	if d.orderbook != nil {
-		d.orderbook.SetSymbols(symbols)
-	}
 }
 
 func (d *eventDispatcher) OrderbookSessionFailed(reason string) {

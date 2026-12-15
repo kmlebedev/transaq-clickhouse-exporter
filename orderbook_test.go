@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strings"
 	"sync"
@@ -194,6 +195,59 @@ func waitForOb(t *testing.T, timeout time.Duration, what string, cond func() boo
 	t.Fatalf("timed out waiting for %s", what)
 }
 
+func waitObWriterFatal(t *testing.T, writer *orderbookWriter) error {
+	t.Helper()
+	waitForOb(t, time.Second, "orderbook writer fatal", func() bool {
+		return writer.Err() != nil
+	})
+	return writer.Err()
+}
+
+func obReconnectCatalog() Catalog {
+	return Catalog{Securities: []Security{{
+		SecID: 10, Active: true, SecCode: "BOND1", Board: "TQCB", SecType: "BOND",
+	}}}
+}
+
+type obReconnectSession struct {
+	catalog Catalog
+	mu      sync.Mutex
+	subs    []Subscription
+	events  []Event
+	wait    bool
+}
+
+func (s *obReconnectSession) Catalog() Catalog { return s.catalog }
+
+func (s *obReconnectSession) Subscribe(_ context.Context, sub Subscription) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.subs = append(s.subs, sub)
+	return nil
+}
+
+func (s *obReconnectSession) subscriptions() []Subscription {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]Subscription, len(s.subs))
+	copy(out, s.subs)
+	return out
+}
+
+func (s *obReconnectSession) Run(ctx context.Context, handler func(Event) error) error {
+	for _, event := range s.events {
+		if err := handler(event); err != nil {
+			return err
+		}
+	}
+	if s.wait {
+		<-ctx.Done()
+	}
+	return nil
+}
+
+func (s *obReconnectSession) Close() error { return nil }
+
 func useObFakeConn(t *testing.T, fake *obFakeConn) {
 	t.Helper()
 	previous := connect
@@ -320,13 +374,31 @@ func TestOrderbookDDLAndSettings(t *testing.T) {
 	if settings.BatchSize != 17 || settings.FlushEvery != 25*time.Millisecond || settings.SnapshotEvery != 75*time.Millisecond {
 		t.Fatalf("custom orderbook settings = %+v", settings)
 	}
-}
 
+	t.Setenv(EnvOrderbookInvalidThreshold, "")
+	t.Setenv(EnvOrderbookInvalidWindowMS, "")
+	storm := orderbookStormSettingsFromEnv()
+	if storm.Threshold != 5 || storm.Window != time.Minute {
+		t.Fatalf("default storm settings = %+v", storm)
+	}
+	t.Setenv(EnvOrderbookInvalidThreshold, "3")
+	t.Setenv(EnvOrderbookInvalidWindowMS, "250")
+	storm = orderbookStormSettingsFromEnv()
+	if storm.Threshold != 3 || storm.Window != 250*time.Millisecond {
+		t.Fatalf("custom storm settings = %+v", storm)
+	}
+	// Invalid values are handled explicitly: warn + default, never zero/disabled.
+	t.Setenv(EnvOrderbookInvalidThreshold, "bad")
+	t.Setenv(EnvOrderbookInvalidWindowMS, "-5")
+	storm = orderbookStormSettingsFromEnv()
+	if storm.Threshold != 5 || storm.Window != time.Minute {
+		t.Fatalf("invalid storm settings = %+v, want defaults", storm)
+	}
+}
 func TestOrderbookSnapshotDeltaDeletionSourceAndYieldPresence(t *testing.T) {
 	fake := newObFakeConn()
 	useObFakeConn(t, fake)
 	writer := newOrderbookWriter(obOptions(time.Hour))
-	writer.SetSymbols([]Symbol{{Board: "TQCB", SecCode: "BOND1"}})
 
 	snapshot := obEvent(obSession1, 1, "TQCB", "BOND1",
 		obBid(100.25, 10, "MMBR"),
@@ -490,17 +562,10 @@ func (s *obFakeSubscriber) snapshot() []Subscription {
 	return out
 }
 
-func TestOrderbookRecoverGapResubscribeNewSessionSnapshot(t *testing.T) {
+func TestOrderbookRecoverGapsAndEscalatesToSupervisedReconnect(t *testing.T) {
 	fake := newObFakeConn()
 	useObFakeConn(t, fake)
-	sub := &obFakeSubscriber{}
-	opts := obOptions(time.Hour)
-	opts.Symbols = []Symbol{{Board: "TQCB", SecCode: "BOND1"}}
-	opts.Resubscribe = func(ctx context.Context, symbols []Symbol) error {
-		return sub.Subscribe(ctx, Subscription{Quotes: symbols})
-	}
-	writer := newOrderbookWriter(opts)
-
+	writer := newOrderbookWriter(obOptions(time.Hour))
 	if err := writer.Push(obEvent(obSession1, 1, "TQCB", "BOND1",
 		obBid(99, 5, ""), obAsk(101, 5, ""))); err != nil {
 		t.Fatal(err)
@@ -508,33 +573,17 @@ func TestOrderbookRecoverGapResubscribeNewSessionSnapshot(t *testing.T) {
 	if err := writer.Push(obStatus(true, true, obSession1, "")); err != nil {
 		t.Fatal(err)
 	}
-	if err := writer.Push(obStatus(true, false, obSession2, "")); err != nil {
-		t.Fatal(err)
-	}
-	// Stale frame for the retired session must not recreate a book.
-	if err := writer.Push(obEvent(obSession1, 2, "TQCB", "BOND1",
-		obBid(98, 100, ""))); err != nil {
-		t.Fatal(err)
+	fatal := waitObWriterFatal(t, writer)
+	if !errors.Is(fatal, errOrderbookResnapshotRequired) {
+		t.Fatalf("recover fatal = %v, want resnapshot required", fatal)
 	}
 	if err := writer.Push(obEvent(obSession2, 1, "TQCB", "BOND1",
-		obBid(99.5, 7, ""), obAsk(100.5, 9, ""))); err != nil {
-		t.Fatal(err)
+		obBid(99.5, 7, ""), obAsk(100.5, 9, ""))); err == nil {
+		t.Fatal("writer must not accept a new session frame after recover escalation")
 	}
-	waitForOb(t, time.Second, "recovery resubscribe", func() bool {
-		return len(sub.snapshot()) >= 1
-	})
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
+	if err := writer.Close(); err == nil || !errors.Is(err, errOrderbookResnapshotRequired) {
+		t.Fatalf("Close error = %v, want resnapshot required", err)
 	}
-
-	subs := sub.snapshot()
-	if len(subs) == 0 || len(subs[0].Quotes) != 1 || subs[0].Quotes[0] != (Symbol{Board: "TQCB", SecCode: "BOND1"}) {
-		t.Fatalf("resubscribe = %+v, want TQCB:BOND1", subs)
-	}
-	if len(subs[0].AllTrades) != 0 || len(subs[0].Quotations) != 0 {
-		t.Fatalf("resubscribe mixed feeds: %+v", subs[0])
-	}
-
 	gaps := 0
 	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
 		if row[9] == "gap" {
@@ -546,92 +595,160 @@ func TestOrderbookRecoverGapResubscribeNewSessionSnapshot(t *testing.T) {
 				t.Fatalf("gap row side/reason = %#v", row)
 			}
 		}
-		if row[4] == obSession1 && row[9] != "gap" && row[5].(uint64) == 2 {
-			t.Fatalf("retired session accepted stale frame: %#v", row)
+		if row[4] == obSession2 {
+			t.Fatalf("new session frame was accepted on the old live writer: %#v", row)
 		}
 	}
 	if gaps != 1 {
 		t.Fatalf("gap rows = %d, want 1", gaps)
 	}
 	snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
-	if len(snaps) != 2 {
-		t.Fatalf("snapshots = %d, want old session first + new session first", len(snaps))
-	}
-	if snaps[0][4] != obSession1 || snaps[1][4] != obSession2 || snaps[1][8].(uint64) != 1 {
-		t.Fatalf("snapshot sessions = %v/%v seq %v", snaps[0][4], snaps[1][4], snaps[1][8])
-	}
-	if snaps[1][9].([]float64)[0] != 99.5 || snaps[1][12].([]int64)[0] != 9 {
-		t.Fatalf("new session snapshot state = %#v", snaps[1])
+	if len(snaps) != 1 || snaps[0][4] != obSession1 || snaps[0][8].(uint64) != 1 {
+		t.Fatalf("snapshots = %#v, want only old session initial snapshot", snaps)
 	}
 }
 
-func TestOrderbookInapplicableDeletionInvalidatesUntilFullSnapshot(t *testing.T) {
+func TestOrderbookStatusErrorGapsAndEscalates(t *testing.T) {
 	fake := newObFakeConn()
 	useObFakeConn(t, fake)
-	sub := &obFakeSubscriber{}
-	opts := obOptions(time.Hour)
-	opts.Resubscribe = func(ctx context.Context, symbols []Symbol) error {
-		return sub.Subscribe(ctx, Subscription{Quotes: symbols})
-	}
-	writer := newOrderbookWriter(opts)
+	writer := newOrderbookWriter(obOptions(time.Hour))
 	if err := writer.Push(obEvent(obSession1, 1, "TQCB", "BOND1",
 		obBid(99, 5, ""), obAsk(101, 5, ""))); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Push(obStatus(false, false, obSession1, "terminal lost")); err != nil {
+		t.Fatal(err)
+	}
+	fatal := waitObWriterFatal(t, writer)
+	if !errors.Is(fatal, errOrderbookResnapshotRequired) {
+		t.Fatalf("error status fatal = %v, want resnapshot required", fatal)
+	}
+	if err := writer.Push(obEvent(obSession1, 2, "TQCB", "BOND1", obBid(99, 6, ""))); err == nil {
+		t.Fatal("writer must reject frames after terminal status escalation")
+	}
+	if err := writer.Close(); err == nil || !errors.Is(err, errOrderbookResnapshotRequired) {
+		t.Fatalf("Close error = %v, want resnapshot required", err)
+	}
+	gapFound := false
+	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
+		if row[4] == obSession1 && row[5].(uint64) == 2 && row[9] == "gap" {
+			if row[15] != "session_error" {
+				t.Fatalf("error status gap reason = %#v", row)
+			}
+			gapFound = true
+		}
+	}
+	if !gapFound {
+		t.Fatal("terminal status did not write session_error gap")
+	}
+	snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
+	if len(snaps) != 1 || snaps[0][4] != obSession1 || snaps[0][8].(uint64) != 1 {
+		t.Fatalf("snapshots = %#v, want only initial snapshot", snaps)
+	}
+}
+
+func TestOrderbookLiveSessionChangeEscalatesWithoutSnapshot(t *testing.T) {
+	fake := newObFakeConn()
+	useObFakeConn(t, fake)
+	writer := newOrderbookWriter(obOptions(time.Hour))
+	if err := writer.Push(obEvent(obSession1, 1, "TQCB", "BOND1",
+		obBid(99, 5, ""), obAsk(101, 5, ""))); err != nil {
+		t.Fatal(err)
+	}
+	// Provider-side rotation on a live writer without a supervised reconnect:
+	// the new first frame must not become a snapshot.
+	if err := writer.Push(obEvent(obSession2, 1, "TQCB", "BOND1",
+		obBid(99.5, 7, ""), obAsk(100.5, 9, ""))); err != nil && !errors.Is(err, errOrderbookResnapshotRequired) {
+		t.Fatalf("session change push error = %v", err)
+	}
+	fatal := waitObWriterFatal(t, writer)
+	if !errors.Is(fatal, errOrderbookResnapshotRequired) {
+		t.Fatalf("session change fatal = %v, want resnapshot required", fatal)
+	}
+	if err := writer.Close(); err == nil {
+		t.Fatal("Close must report fatal escalation")
+	}
+	gapFound, rejectedFound := false, false
+	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
+		if row[4] == obSession1 && row[9] == "gap" && row[5].(uint64) == 2 && row[15] == "session_changed" {
+			gapFound = true
+		}
+		if row[4] == obSession2 && row[9] != "gap" && row[15] == "session_changed" {
+			rejectedFound = true
+		}
+	}
+	if !gapFound || !rejectedFound {
+		t.Fatalf("session change gap=%v rejected=%v rows=%#v", gapFound, rejectedFound, fake.rowsFor(ChOrderbookEventsInsertQuery))
+	}
+	snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
+	if len(snaps) != 1 || snaps[0][4] != obSession1 || snaps[0][8].(uint64) != 1 {
+		t.Fatalf("snapshots = %#v, must not accept new live session frame", snaps)
+	}
+}
+func TestOrderbookInapplicableDeletionEscalatesAndRejectsQueuedDelta(t *testing.T) {
+	fake := newObFakeConn()
+	useObFakeConn(t, fake)
+	writer := newOrderbookWriter(obOptions(time.Hour))
+	if err := writer.Push(obEvent(obSession1, 1, "TQCB", "BOND1",
+		obBid(99, 1, ""), obBid(98, 2, ""), obBid(97, 3, ""), obBid(96, 4, ""),
+		obAsk(101, 1, ""), obAsk(102, 2, ""), obAsk(103, 3, ""), obAsk(104, 4, ""))); err != nil {
 		t.Fatal(err)
 	}
 	if err := writer.Push(obEvent(obSession1, 2, "TQCB", "BOND1",
 		obDeleteAsk(101, "MISSING-SOURCE"))); err != nil {
 		t.Fatal(err)
 	}
-	waitForOb(t, time.Second, "resubscribe after inapplicable deletion", func() bool {
-		return len(sub.snapshot()) >= 1
-	})
-	if err := writer.Push(obEvent(obSession1, 3, "TQCB", "BOND1",
-		obBid(99.5, 7, ""), obAsk(100.5, 9, ""))); err != nil {
-		t.Fatal(err)
+	// Typical 2-level delta queued right behind the invalid frame; if the
+	// writer had done an in-place resubscribe it would be mistaken for a full
+	// snapshot (and produce quality=ok with 2 levels instead of 4+4).
+	err := writer.Push(obEvent(obSession1, 3, "TQCB", "BOND1",
+		obBid(99.5, 7, ""), obAsk(100.5, 9, "")))
+	if err != nil && !errors.Is(err, errOrderbookResnapshotRequired) {
+		t.Fatalf("queued delta push error = %v", err)
 	}
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
+	fatal := waitObWriterFatal(t, writer)
+	if !errors.Is(fatal, errOrderbookResnapshotRequired) {
+		t.Fatalf("inapplicable deletion fatal = %v, want resnapshot required", fatal)
+	}
+	if err := writer.Close(); err == nil {
+		t.Fatal("Close must report fatal escalation")
 	}
 
-	subs := sub.snapshot()
-	if len(subs) != 1 || len(subs[0].Quotes) != 1 || subs[0].Quotes[0] != (Symbol{Board: "TQCB", SecCode: "BOND1"}) {
-		t.Fatalf("resubscribe = %+v", subs)
-	}
-	gapFound := false
-	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
-		if row[5].(uint64) == 2 {
-			if row[9] == "gap" {
-				gapFound = true
-				if row[15] != "inapplicable_deletion" || row[10] != "none" {
-					t.Fatalf("gap reason/side = %#v", row)
-				}
-			} else {
-				t.Fatalf("invalid deletion produced raw delta row: %#v", row)
-			}
-		}
-	}
-	if !gapFound {
-		t.Fatal("inapplicable deletion did not write gap row")
-	}
-	snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
-	if len(snaps) != 2 {
-		t.Fatalf("snapshots = %d, want initial + resnapshot only", len(snaps))
-	}
-	if snaps[1][8].(uint64) != 3 || snaps[1][9].([]float64)[0] != 99.5 {
-		t.Fatalf("resnapshot = %#v", snaps[1])
-	}
-	// The resnapshot is the first full frame after invalidation.
-	var kinds []any
+	gapFound, rejectedFound := false, false
 	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
 		if row[5].(uint64) == 3 {
-			kinds = append(kinds, row[9])
+			t.Fatalf("queued delta before new connection was processed: %#v", row)
 		}
+		if row[5].(uint64) != 2 {
+			continue
+		}
+		if row[9] == "gap" {
+			if row[15] != "inapplicable_deletion" || row[10] != "none" {
+				t.Fatalf("gap reason/side = %#v", row)
+			}
+			gapFound = true
+			continue
+		}
+		if row[9] != "delta" || row[15] != "inapplicable_deletion" {
+			t.Fatalf("rejected raw row kind/reason = %#v", row)
+		}
+		if row[10] != "ask" || row[11].(float64) != 101 || row[12].(int64) != -1 || row[13] != "MISSING-SOURCE" {
+			t.Fatalf("rejected raw row fields = %#v", row)
+		}
+		rejectedFound = true
 	}
-	if len(kinds) != 2 || kinds[0] != "snapshot" || kinds[1] != "snapshot" {
-		t.Fatalf("resnapshot raw kinds = %v, want snapshot/snapshot", kinds)
+	if !gapFound || !rejectedFound {
+		t.Fatalf("gap=%v rejected=%v rows=%#v", gapFound, rejectedFound, fake.rowsFor(ChOrderbookEventsInsertQuery))
+	}
+	snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
+	if len(snaps) != 1 {
+		t.Fatalf("snapshots = %d, want only initial snapshot; got %#v", len(snaps), snaps)
+	}
+	initial := snaps[0]
+	if initial[8].(uint64) != 1 || initial[13] != "ok" || len(initial[9].([]float64)) != 4 || len(initial[11].([]float64)) != 4 {
+		t.Fatalf("initial snapshot = %#v", initial)
 	}
 }
-
 func TestOrderbookCrossedEmptyOneSidedAndSourceAggregation(t *testing.T) {
 	fake := newObFakeConn()
 	useObFakeConn(t, fake)
@@ -802,7 +919,6 @@ func TestOrderbookCloseFlushesQueuedEventsAndTrailingSnapshots(t *testing.T) {
 	opts := obOptions(time.Hour)
 	opts.BatchSize = 3
 	writer := newOrderbookWriter(opts)
-	writer.SetSymbols([]Symbol{{Board: "TQCB", SecCode: "BOND1"}})
 	if err := writer.Push(obEvent(obSession1, 1, "TQCB", "BOND1",
 		obBid(99, 1, ""), obAsk(101, 1, ""))); err != nil {
 		t.Fatal(err)
@@ -899,69 +1015,81 @@ func TestOrderbookFailedInsertFailsWriter(t *testing.T) {
 	}
 }
 
-func TestOrderbookSeqGapInvalidatesAndResubscribes(t *testing.T) {
+func TestOrderbookSeqGapEscalatesAndWritesRejectedRaw(t *testing.T) {
 	fake := newObFakeConn()
 	useObFakeConn(t, fake)
-	sub := &obFakeSubscriber{}
-	var mu sync.Mutex
-	var resubSymbols []Symbol
-	opts := obOptions(time.Hour)
-	opts.Symbols = []Symbol{{Board: "TQCB", SecCode: "BOND1"}}
-	opts.Resubscribe = func(ctx context.Context, symbols []Symbol) error {
-		mu.Lock()
-		resubSymbols = append(resubSymbols, symbols...)
-		mu.Unlock()
-		return sub.Subscribe(ctx, Subscription{Quotes: symbols})
-	}
-	writer := newOrderbookWriter(opts)
+	writer := newOrderbookWriter(obOptions(time.Hour))
 	if err := writer.Push(obEvent(obSession1, 1, "TQCB", "BOND1",
-		obBid(99, 1, ""), obAsk(101, 1, ""))); err != nil {
+		obBid(99, 5, ""), obAsk(101, 5, ""))); err != nil {
 		t.Fatal(err)
 	}
-	// Lose seq 2 and receive seq 3. The frame must not be applied as a delta
-	// or as a valid snapshot; a gap is written and resubscribe requested.
+	// Lose seq 2 and receive seq 3. The rejected frame must be preserved as
+	// raw with its received seq and must never be applied as a snapshot.
 	if err := writer.Push(obEvent(obSession1, 3, "TQCB", "BOND1",
-		obBid(98, 100, ""))); err != nil {
+		obBid(98, 100, ""), obAsk(101, 3, ""))); err != nil {
 		t.Fatal(err)
 	}
-	waitForOb(t, time.Second, "seq gap resubscribe", func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(resubSymbols) >= 1
-	})
-	// Next full frame after resubscribe is accepted as snapshot.
+	fatal := waitObWriterFatal(t, writer)
+	if !errors.Is(fatal, errOrderbookResnapshotRequired) {
+		t.Fatalf("seq gap fatal = %v, want resnapshot required", fatal)
+	}
 	if err := writer.Push(obEvent(obSession1, 4, "TQCB", "BOND1",
-		obBid(99.5, 7, ""), obAsk(100.5, 9, ""))); err != nil {
-		t.Fatal(err)
+		obBid(99.5, 7, ""), obAsk(100.5, 9, ""))); err == nil {
+		t.Fatal("writer must reject frames after seq-gap escalation")
 	}
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
+	if err := writer.Close(); err == nil || !errors.Is(err, errOrderbookResnapshotRequired) {
+		t.Fatalf("Close error = %v, want resnapshot required", err)
 	}
-	eventRows := fake.rowsFor(ChOrderbookEventsInsertQuery)
 	gapFound := false
-	for _, row := range eventRows {
+	rejected := 0
+	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
 		if row[5].(uint64) == 3 {
-			t.Fatalf("gap event frame was written as raw row: %#v", row)
+			if row[9] == "gap" {
+				t.Fatalf("received seq 3 must not be represented as a missing gap row: %#v", row)
+			}
+			if row[9] != "delta" || row[15] != "discarded_seq_gap" {
+				t.Fatalf("rejected raw row kind/reason = %#v", row)
+			}
+			rejected++
+			continue
 		}
 		if row[9] == "gap" {
-			gapFound = true
-			if row[4] != obSession1 || row[5].(uint64) != 2 || row[6] != "TQCB" || row[7] != "BOND1" || row[15] != "seq_gap" {
-				t.Fatalf("seq gap row = %#v", row)
+			reason := fmt.Sprint(row[15])
+			if row[4] != obSession1 || row[5].(uint64) != 2 || row[6] != "TQCB" || row[7] != "BOND1" {
+				t.Fatalf("seq gap row identity = %#v", row)
 			}
+			if !strings.Contains(reason, "seq_gap") || !strings.Contains(reason, "expected=2") || !strings.Contains(reason, "got=3") {
+				t.Fatalf("seq gap reason = %q, want seq_gap expected=2 got=3", reason)
+			}
+			gapFound = true
 		}
 	}
 	if !gapFound {
 		t.Fatal("seq gap row missing")
 	}
-	snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
-	if len(snaps) != 2 {
-		t.Fatalf("snapshots = %d, want initial + post-resubscribe snapshot", len(snaps))
+	if rejected != 2 {
+		t.Fatalf("rejected raw rows for seq 3 = %d, want 2 (both levels preserved)", rejected)
 	}
-	if snaps[1][8].(uint64) != 4 || snaps[1][9].([]float64)[0] != 99.5 {
-		t.Fatalf("post-gap snapshot = %#v", snaps[1])
+	var sawBid, sawAsk bool
+	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
+		if row[5].(uint64) != 3 {
+			continue
+		}
+		if row[10] == "bid" && row[11].(float64) == 98 && row[12].(int64) == 100 {
+			sawBid = true
+		}
+		if row[10] == "ask" && row[11].(float64) == 101 && row[12].(int64) == 3 {
+			sawAsk = true
+		}
+	}
+	if !sawBid || !sawAsk {
+		t.Fatal("rejected seq 3 raw levels were not preserved")
+	}
+	snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
+	if len(snaps) != 1 || snaps[0][8].(uint64) != 1 || snaps[0][13] != "ok" {
+		t.Fatalf("snapshots = %#v, want only initial snapshot (no seq 3 quality=ok)", snaps)
 	}
 }
-
 func TestOrderbookLegacyQuotesCompatibleAndNewPathNoClamp(t *testing.T) {
 	fake := newObFakeConn()
 	useObFakeConn(t, fake)
@@ -973,7 +1101,6 @@ func TestOrderbookLegacyQuotesCompatibleAndNewPathNoClamp(t *testing.T) {
 	dispatcher := newEventDispatcher(ctx, exportConfig{
 		OrderbookSymbols: []Symbol{{Board: "TQCB", SecCode: "BOND1"}},
 	}, nil, nil)
-	dispatcher.SetOrderbookSymbols([]Symbol{{Board: "TQCB", SecCode: "BOND1"}})
 	event := obEvent(obSession1, 1, "TQCB", "BOND1",
 		QuoteLevel{Price: 123.456789, Source: "MMBR", Yield: 350, YieldValid: true, Buy: 100000},
 		QuoteLevel{Price: 100.10, Source: "", Sell: 7},
@@ -1013,7 +1140,7 @@ func TestOrderbookLegacyQuotesCompatibleAndNewPathNoClamp(t *testing.T) {
 	}
 }
 
-func TestEventDispatcherOrderbookRecoverWiresResubscribe(t *testing.T) {
+func TestEventDispatcherOrderbookRecoverEscalatesWithoutResubscribe(t *testing.T) {
 	fake := newObFakeConn()
 	useObFakeConn(t, fake)
 	sub := &obFakeSubscriber{}
@@ -1024,7 +1151,6 @@ func TestEventDispatcherOrderbookRecoverWiresResubscribe(t *testing.T) {
 	defer cancel()
 	cfg := exportConfig{OrderbookSymbols: []Symbol{{Board: "TQCB", SecCode: "BOND1"}}}
 	dispatcher := newEventDispatcher(ctx, cfg, sub, nil)
-	dispatcher.SetOrderbookSymbols([]Symbol{{Board: "TQCB", SecCode: "BOND1"}})
 	if err := dispatcher.Handle(obEvent(obSession1, 1, "TQCB", "BOND1",
 		obBid(99, 1, ""), obAsk(101, 1, ""))); err != nil {
 		t.Fatal(err)
@@ -1032,30 +1158,32 @@ func TestEventDispatcherOrderbookRecoverWiresResubscribe(t *testing.T) {
 	if err := dispatcher.Handle(obStatus(true, true, obSession1, "")); err != nil {
 		t.Fatal(err)
 	}
-	if err := dispatcher.Handle(obStatus(true, false, obSession2, "")); err != nil {
-		t.Fatal(err)
-	}
-	waitForOb(t, time.Second, "dispatcher resubscribe", func() bool {
-		return len(sub.snapshot()) >= 1
+	waitForOb(t, time.Second, "dispatcher fatal escalation", func() bool {
+		return dispatcher.OrderbookErr() != nil
 	})
-	if err := dispatcher.Close(); err != nil {
-		t.Fatal(err)
+	if err := dispatcher.Handle(obEvent(obSession2, 1, "TQCB", "BOND1",
+		obBid(99.5, 7, ""), obAsk(100.5, 9, ""))); err == nil {
+		t.Fatal("dispatcher must reject frames after fatal escalation")
 	}
-	subs := sub.snapshot()
-	if len(subs) == 0 || len(subs[0].Quotes) != 1 || subs[0].Quotes[0] != (Symbol{Board: "TQCB", SecCode: "BOND1"}) {
-		t.Fatalf("dispatcher resubscribe = %+v", subs)
+	if err := dispatcher.Close(); err == nil {
+		t.Fatal("dispatcher Close must return escalation error")
+	}
+	if subs := sub.snapshot(); len(subs) != 0 {
+		t.Fatalf("in-place resubscribe is forbidden; got %+v", subs)
 	}
 	gapRows := 0
 	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
 		if row[9] == "gap" {
 			gapRows++
 		}
+		if row[4] == obSession2 {
+			t.Fatalf("new session frame on live writer was written: %#v", row)
+		}
 	}
 	if gapRows != 1 {
 		t.Fatalf("gap rows = %d, want 1", gapRows)
 	}
 }
-
 func TestOrderbookSessionFailedWritesGap(t *testing.T) {
 	fake := newObFakeConn()
 	useObFakeConn(t, fake)
@@ -1065,8 +1193,12 @@ func TestOrderbookSessionFailedWritesGap(t *testing.T) {
 		t.Fatal(err)
 	}
 	writer.SessionFailed("session_error")
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
+	fatal := waitObWriterFatal(t, writer)
+	if !errors.Is(fatal, errOrderbookResnapshotRequired) {
+		t.Fatalf("session failure fatal = %v, want resnapshot required", fatal)
+	}
+	if err := writer.Close(); err == nil || !errors.Is(err, errOrderbookResnapshotRequired) {
+		t.Fatalf("Close error = %v, want resnapshot required", err)
 	}
 	gaps := 0
 	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
@@ -1078,47 +1210,102 @@ func TestOrderbookSessionFailedWritesGap(t *testing.T) {
 		t.Fatalf("session_error gap rows = %d, want 1", gaps)
 	}
 }
-
-func TestOrderbookDeletionWithoutPriceInvalidates(t *testing.T) {
+func TestOrderbookDeletionWithoutPriceEscalatesAndPreservesRejectedRaw(t *testing.T) {
 	fake := newObFakeConn()
 	useObFakeConn(t, fake)
-	sub := &obFakeSubscriber{}
-	opts := obOptions(time.Hour)
-	opts.Resubscribe = func(ctx context.Context, symbols []Symbol) error {
-		return sub.Subscribe(ctx, Subscription{Quotes: symbols})
-	}
-	writer := newOrderbookWriter(opts)
+	writer := newOrderbookWriter(obOptions(time.Hour))
 	if err := writer.Push(obEvent(obSession1, 1, "TQCB", "BOND1",
 		obBid(99, 5, ""), obAsk(101, 5, ""))); err != nil {
 		t.Fatal(err)
 	}
+	// Partially valid delta: one valid level update and one deletion with a
+	// lost price. The whole frame is rejected, but both raw levels must be
+	// preserved with a nonempty reason.
 	if err := writer.Push(obEvent(obSession1, 2, "TQCB", "BOND1",
+		obBid(99, 7, ""),
 		QuoteLevel{Price: 0, Source: "", Buy: -1})); err != nil {
 		t.Fatal(err)
 	}
-	waitForOb(t, time.Second, "resubscribe after deletion without price", func() bool {
-		return len(sub.snapshot()) >= 1
-	})
-	if err := writer.Close(); err != nil {
-		t.Fatal(err)
+	fatal := waitObWriterFatal(t, writer)
+	if !errors.Is(fatal, errOrderbookResnapshotRequired) {
+		t.Fatalf("deletion price missing fatal = %v, want resnapshot required", fatal)
+	}
+	if err := writer.Close(); err == nil {
+		t.Fatal("Close must report fatal escalation")
 	}
 	gapFound := false
+	rejectedPrices := map[float64]int64{}
 	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
-		if row[5].(uint64) == 2 {
-			if row[9] != "gap" || row[15] != "deletion_price_missing" {
-				t.Fatalf("deletion without price row = %#v", row)
+		if row[5].(uint64) != 2 {
+			continue
+		}
+		if row[9] == "gap" {
+			if row[15] != "deletion_price_missing" {
+				t.Fatalf("gap reason = %#v", row)
 			}
 			gapFound = true
+			continue
 		}
+		if row[9] != "delta" || row[15] != "deletion_price_missing" {
+			t.Fatalf("rejected raw row kind/reason = %#v", row)
+		}
+		if row[10] != "bid" {
+			t.Fatalf("rejected raw side = %#v", row)
+		}
+		rejectedPrices[row[11].(float64)] = row[12].(int64)
 	}
-	if !gapFound {
-		t.Fatal("deletion without price did not write gap row")
+	if !gapFound || len(rejectedPrices) != 2 || rejectedPrices[99] != 7 || rejectedPrices[0] != -1 {
+		t.Fatalf("gap=%v rejectedPrices=%v rows=%#v", gapFound, rejectedPrices, fake.rowsFor(ChOrderbookEventsInsertQuery))
 	}
 	if snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery); len(snaps) != 1 {
 		t.Fatalf("snapshots = %d, want only initial snapshot", len(snaps))
 	}
 }
 
+func TestOrderbookRejectedFrameYieldOverflowUsesNullAndReason(t *testing.T) {
+	fake := newObFakeConn()
+	useObFakeConn(t, fake)
+	writer := newOrderbookWriter(obOptions(time.Hour))
+	if err := writer.Push(obEvent(obSession1, 1, "TQCB", "BOND1",
+		obBid(99, 5, ""), obAsk(101, 5, ""))); err != nil {
+		t.Fatal(err)
+	}
+	overflowYield := int(math.MaxInt32) + 1
+	if err := writer.Push(obEvent(obSession1, 2, "TQCB", "BOND1",
+		QuoteLevel{Price: 100, Source: "MMBR", Yield: overflowYield, YieldValid: true, Buy: 5})); err != nil {
+		t.Fatal(err)
+	}
+	fatal := waitObWriterFatal(t, writer)
+	if !errors.Is(fatal, errOrderbookResnapshotRequired) {
+		t.Fatalf("yield overflow fatal = %v, want resnapshot required", fatal)
+	}
+	if err := writer.Close(); err == nil {
+		t.Fatal("Close must report fatal escalation")
+	}
+	rawFound := false
+	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
+		if row[5].(uint64) != 2 || row[9] == "gap" {
+			continue
+		}
+		if row[9] != "delta" || row[10] != "bid" || row[11].(float64) != 100 || row[12].(int64) != 5 {
+			t.Fatalf("rejected raw row fields = %#v", row)
+		}
+		if row[14] != nil {
+			t.Fatalf("unrepresentable yield must be NULL, got %#v", row[14])
+		}
+		reason := fmt.Sprint(row[15])
+		if !strings.Contains(reason, "invalid_level") || !strings.Contains(reason, "yield_overflow") {
+			t.Fatalf("rejected raw reason = %q, want invalid_level:yield_overflow", reason)
+		}
+		rawFound = true
+	}
+	if !rawFound {
+		t.Fatal("rejected yield-overflow raw row missing")
+	}
+	if snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery); len(snaps) != 1 {
+		t.Fatalf("snapshots = %d, want only initial snapshot", len(snaps))
+	}
+}
 func TestOrderbookSnapshotRejectsDeletionMarker(t *testing.T) {
 	book := newOrderbook()
 	err := book.applySnapshot([]QuoteLevel{obDeleteBid(99, "")})
@@ -1199,5 +1386,317 @@ func TestOrderbookSourceIdentityUpdateDeleteAndAggregation(t *testing.T) {
 	if err := book.applyDelta([]QuoteLevel{obDeleteBid(100, "A")}); err == nil ||
 		orderbookInvalidReason(err) != OrderbookReasonInapplicableDeletion {
 		t.Fatalf("repeated source deletion error = %v", err)
+	}
+}
+
+func TestOrderbookStormBreakerWindowAndTrip(t *testing.T) {
+	base := time.Unix(1000, 0).UTC()
+	breaker := newOrderbookStormBreaker(orderbookStormConfig{Threshold: 3, Window: time.Minute})
+	symbol := Symbol{Board: "TQCB", SecCode: "BOND1"}
+	if err := breaker.record(symbol, base, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := breaker.record(symbol, base.Add(10*time.Second), "second"); err != nil {
+		t.Fatal(err)
+	}
+	// Old events decay out of the sliding window.
+	if err := breaker.record(symbol, base.Add(70*time.Second), "third-after-window"); err != nil {
+		t.Fatalf("expected old invalidations to decay: %v", err)
+	}
+	if err := breaker.record(symbol, base.Add(80*time.Second), "fourth"); err != nil {
+		t.Fatal(err)
+	}
+	err := breaker.record(symbol, base.Add(90*time.Second), "fifth")
+	if err == nil || !errors.Is(err, errOrderbookResnapshotStorm) {
+		t.Fatalf("storm breaker error = %v, want resnapshot storm", err)
+	}
+	if again := breaker.record(symbol, base.Add(200*time.Second), "after"); !errors.Is(again, errOrderbookResnapshotStorm) {
+		t.Fatalf("storm breaker must stay tripped: %v", again)
+	}
+}
+
+func TestOrderbookSupervisedReconnectCycle(t *testing.T) {
+	fake := newObFakeConn()
+	useObFakeConn(t, fake)
+	t.Setenv(EnvOrderbookBatchSize, "1000")
+	t.Setenv(EnvOrderbookFlushMS, "60000")
+	t.Setenv(EnvOrderbookSnapshotMS, "60000")
+	t.Setenv(EnvOrderbookInvalidThreshold, "10")
+	t.Setenv(EnvOrderbookInvalidWindowMS, "60000")
+
+	session1 := &obReconnectSession{
+		catalog: obReconnectCatalog(),
+		wait:    true,
+		events: []Event{
+			obEvent(obSession1, 1, "TQCB", "BOND1",
+				obBid(99, 1, ""), obBid(98, 2, ""), obBid(97, 3, ""), obBid(96, 4, ""),
+				obAsk(101, 1, ""), obAsk(102, 2, ""), obAsk(103, 3, ""), obAsk(104, 4, "")),
+			obEvent(obSession1, 2, "TQCB", "BOND1", obDeleteAsk(101, "MISSING-SOURCE")),
+			obEvent(obSession1, 3, "TQCB", "BOND1", obBid(99.5, 7, ""), obAsk(100.5, 9, "")),
+		},
+	}
+	session2 := &obReconnectSession{
+		catalog: obReconnectCatalog(),
+		events: []Event{
+			obEvent(obSession2, 1, "TQCB", "BOND1",
+				obBid(99.5, 7, ""), obBid(99, 2, ""),
+				obAsk(100.5, 9, ""), obAsk(101, 2, "")),
+		},
+	}
+	provider := &fakeProvider{factory: func(attempt int) (Session, error) {
+		if attempt == 1 {
+			return session1, nil
+		}
+		return session2, nil
+	}}
+	cfg := exportConfig{OrderbookSymbols: []Symbol{{Board: "TQCB", SecCode: "BOND1"}}}
+	err := runExporter(context.Background(), provider, cfg, reconnectConfig{
+		RetryMin: time.Millisecond, RetryMax: 2 * time.Millisecond, SessionStableAfter: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("supervised reconnect failed: %v", err)
+	}
+	if provider.opens != 2 {
+		t.Fatalf("provider opens = %d, want 2 supervised sessions", provider.opens)
+	}
+	for i, session := range []*obReconnectSession{session1, session2} {
+		subs := session.subscriptions()
+		if len(subs) != 1 || len(subs[0].Quotes) != 1 || subs[0].Quotes[0] != (Symbol{Board: "TQCB", SecCode: "BOND1"}) {
+			t.Fatalf("session %d subscriptions = %+v, want one quotes subscription", i+1, subs)
+		}
+	}
+
+	gapFound, rejectedFound, queuedFound := false, false, false
+	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
+		if row[4] == obSession1 && row[5].(uint64) == 3 {
+			queuedFound = true
+		}
+		if row[4] == obSession1 && row[5].(uint64) == 2 {
+			if row[9] == "gap" && row[15] == "inapplicable_deletion" {
+				gapFound = true
+			}
+			if row[9] == "delta" && row[15] == "inapplicable_deletion" && row[10] == "ask" && row[12].(int64) == -1 {
+				rejectedFound = true
+			}
+		}
+		if row[4] == obSession2 && row[9] != "snapshot" {
+			t.Fatalf("new supervised connection first frame must be snapshot: %#v", row)
+		}
+	}
+	if !gapFound || !rejectedFound {
+		t.Fatalf("gap=%v rejected=%v rows=%#v", gapFound, rejectedFound, fake.rowsFor(ChOrderbookEventsInsertQuery))
+	}
+	if queuedFound {
+		t.Fatalf("delta queued behind invalid frame was processed before supervised reconnect: %#v", fake.rowsFor(ChOrderbookEventsInsertQuery))
+	}
+	snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
+	if len(snaps) != 2 {
+		t.Fatalf("snapshots = %d, want old initial + new supervised snapshot: %#v", len(snaps), snaps)
+	}
+	oldSnap, newSnap := snaps[0], snaps[1]
+	if oldSnap[4] != obSession1 || oldSnap[8].(uint64) != 1 || oldSnap[13] != "ok" ||
+		len(oldSnap[9].([]float64)) != 4 || len(oldSnap[11].([]float64)) != 4 {
+		t.Fatalf("old session snapshot = %#v", oldSnap)
+	}
+	if newSnap[4] != obSession2 || newSnap[8].(uint64) != 1 || newSnap[13] != "ok" ||
+		len(newSnap[9].([]float64)) != 2 || len(newSnap[11].([]float64)) != 2 {
+		t.Fatalf("new session snapshot = %#v", newSnap)
+	}
+	for _, row := range snaps {
+		if row[4] == obSession1 && row[8].(uint64) == 3 {
+			t.Fatalf("rejected delta produced a snapshot: %#v", row)
+		}
+	}
+}
+
+func TestOrderbookResnapshotStormStopsSupervisor(t *testing.T) {
+	fake := newObFakeConn()
+	useObFakeConn(t, fake)
+	t.Setenv(EnvOrderbookBatchSize, "1000")
+	t.Setenv(EnvOrderbookFlushMS, "60000")
+	t.Setenv(EnvOrderbookSnapshotMS, "60000")
+	t.Setenv(EnvOrderbookInvalidThreshold, "2")
+	t.Setenv(EnvOrderbookInvalidWindowMS, "60000")
+
+	makeSession := func(sessionID string) *obReconnectSession {
+		return &obReconnectSession{
+			catalog: obReconnectCatalog(),
+			wait:    true,
+			events: []Event{
+				obEvent(sessionID, 1, "TQCB", "BOND1",
+					obBid(99, 5, ""), obAsk(101, 5, "")),
+				obEvent(sessionID, 2, "TQCB", "BOND1", obDeleteAsk(101, "MISSING-SOURCE")),
+			},
+		}
+	}
+	session1 := makeSession(obSession1)
+	session2 := makeSession(obSession2)
+	thirdOpened := false
+	provider := &fakeProvider{factory: func(attempt int) (Session, error) {
+		switch attempt {
+		case 1:
+			return session1, nil
+		case 2:
+			return session2, nil
+		default:
+			thirdOpened = true
+			return &obReconnectSession{
+				catalog: obReconnectCatalog(),
+				events:  []Event{obEvent(obSession2, 1, "TQCB", "BOND1", obBid(99, 5, ""), obAsk(101, 5, ""))},
+			}, nil
+		}
+	}}
+	cfg := exportConfig{OrderbookSymbols: []Symbol{{Board: "TQCB", SecCode: "BOND1"}}}
+	err := runExporter(context.Background(), provider, cfg, reconnectConfig{
+		RetryMin: time.Millisecond, RetryMax: 2 * time.Millisecond, SessionStableAfter: time.Hour,
+	})
+	if err == nil || !errors.Is(err, errOrderbookResnapshotStorm) {
+		t.Fatalf("runExporter error = %v, want resnapshot storm", err)
+	}
+	if provider.opens != 2 || thirdOpened {
+		t.Fatalf("provider opens = %d, thirdOpened=%v; storm must stop automatic reconnect", provider.opens, thirdOpened)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if provider.opens != 2 || thirdOpened {
+		t.Fatal("supervisor continued reconnecting after storm trip")
+	}
+
+	gapReasons := map[string]int{}
+	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
+		if row[9] == "gap" {
+			gapReasons[fmt.Sprint(row[15])]++
+		}
+	}
+	if gapReasons["inapplicable_deletion"] != 1 || gapReasons["resnapshot_storm"] != 1 {
+		t.Fatalf("gap reasons = %v, want first cause + resnapshot_storm", gapReasons)
+	}
+	snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
+	if len(snaps) != 2 {
+		t.Fatalf("snapshots = %d, want initial snapshot per supervised connection", len(snaps))
+	}
+	for _, row := range snaps {
+		if row[13] != "ok" {
+			t.Fatalf("initial supervised snapshot quality = %#v", row)
+		}
+	}
+}
+
+func TestOrderbookSupervisedReconnectAfterSeqGap(t *testing.T) {
+	fake := newObFakeConn()
+	useObFakeConn(t, fake)
+	t.Setenv(EnvOrderbookBatchSize, "1000")
+	t.Setenv(EnvOrderbookFlushMS, "60000")
+	t.Setenv(EnvOrderbookSnapshotMS, "60000")
+	t.Setenv(EnvOrderbookInvalidThreshold, "10")
+	t.Setenv(EnvOrderbookInvalidWindowMS, "60000")
+
+	session1 := &obReconnectSession{
+		catalog: obReconnectCatalog(),
+		wait:    true,
+		events: []Event{
+			obEvent(obSession1, 1, "TQCB", "BOND1",
+				obBid(99, 1, ""), obBid(98, 2, ""),
+				obAsk(101, 1, ""), obAsk(102, 2, "")),
+			obEvent(obSession1, 3, "TQCB", "BOND1",
+				obBid(99.5, 7, ""), obAsk(100.5, 9, "")),
+		},
+	}
+	session2 := &obReconnectSession{
+		catalog: obReconnectCatalog(),
+		events: []Event{
+			obEvent(obSession2, 1, "TQCB", "BOND1",
+				obBid(99.5, 7, ""), obAsk(100.5, 9, "")),
+		},
+	}
+	provider := &fakeProvider{factory: func(attempt int) (Session, error) {
+		if attempt == 1 {
+			return session1, nil
+		}
+		return session2, nil
+	}}
+	cfg := exportConfig{OrderbookSymbols: []Symbol{{Board: "TQCB", SecCode: "BOND1"}}}
+	err := runExporter(context.Background(), provider, cfg, reconnectConfig{
+		RetryMin: time.Millisecond, RetryMax: 2 * time.Millisecond, SessionStableAfter: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("supervised reconnect after seq gap failed: %v", err)
+	}
+	if provider.opens != 2 {
+		t.Fatalf("provider opens = %d, want 2", provider.opens)
+	}
+	for i, session := range []*obReconnectSession{session1, session2} {
+		subs := session.subscriptions()
+		if len(subs) != 1 || len(subs[0].Quotes) != 1 {
+			t.Fatalf("session %d subscriptions = %+v", i+1, subs)
+		}
+	}
+	gapFound, rejectedFound := false, false
+	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
+		if row[4] == obSession1 && row[9] == "gap" && row[5].(uint64) == 2 {
+			reason := fmt.Sprint(row[15])
+			if strings.Contains(reason, "seq_gap") && strings.Contains(reason, "expected=2") && strings.Contains(reason, "got=3") {
+				gapFound = true
+			}
+		}
+		if row[4] == obSession1 && row[5].(uint64) == 3 && row[9] == "delta" && row[15] == "discarded_seq_gap" {
+			rejectedFound = true
+		}
+		if row[4] == obSession2 && row[9] != "snapshot" {
+			t.Fatalf("new supervised session frame = %#v, want snapshot", row)
+		}
+	}
+	if !gapFound || !rejectedFound {
+		t.Fatalf("gap=%v rejected=%v rows=%#v", gapFound, rejectedFound, fake.rowsFor(ChOrderbookEventsInsertQuery))
+	}
+	snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
+	if len(snaps) != 2 || snaps[0][4] != obSession1 || snaps[1][4] != obSession2 || snaps[1][13] != "ok" {
+		t.Fatalf("snapshots = %#v, want initial + new supervised snapshot", snaps)
+	}
+	for _, row := range snaps {
+		if row[4] == obSession1 && row[8].(uint64) == 3 {
+			t.Fatalf("seq-gap rejected frame produced snapshot: %#v", row)
+		}
+	}
+}
+
+func TestOrderbookRecoverFlushesTrailingBeforeEscalation(t *testing.T) {
+	fake := newObFakeConn()
+	useObFakeConn(t, fake)
+	writer := newOrderbookWriter(obOptions(time.Hour))
+	if err := writer.Push(obEvent(obSession1, 1, "TQCB", "BOND1",
+		obBid(99, 5, ""), obAsk(101, 5, ""))); err != nil {
+		t.Fatal(err)
+	}
+	// Delta within the snapshot throttle window leaves a dirty trailing state.
+	if err := writer.Push(obEvent(obSession1, 2, "TQCB", "BOND1",
+		obBid(99, 9, ""))); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Push(obStatus(true, true, obSession1, "")); err != nil {
+		t.Fatal(err)
+	}
+	fatal := waitObWriterFatal(t, writer)
+	if !errors.Is(fatal, errOrderbookResnapshotRequired) {
+		t.Fatalf("recover fatal = %v, want resnapshot required", fatal)
+	}
+	if err := writer.Close(); err == nil {
+		t.Fatal("Close must report fatal escalation")
+	}
+	snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
+	if len(snaps) != 2 {
+		t.Fatalf("snapshots = %d, want initial + trailing before stop: %#v", len(snaps), snaps)
+	}
+	trailing := snaps[1]
+	if trailing[8].(uint64) != 2 || trailing[10].([]int64)[0] != 9 || trailing[13] != "ok" {
+		t.Fatalf("trailing snapshot before recovery stop = %#v", trailing)
+	}
+	gapFound := false
+	for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
+		if row[9] == "gap" && row[15] == "recover" && row[5].(uint64) == 3 {
+			gapFound = true
+		}
+	}
+	if !gapFound {
+		t.Fatal("recover gap seq 3 missing")
 	}
 }

@@ -30,8 +30,9 @@ const (
 	OrderbookReasonDeletionPriceMissing = "deletion_price_missing"
 	OrderbookReasonInvalidLevel         = "invalid_level"
 	OrderbookReasonSeqGap               = "seq_gap"
+	OrderbookReasonDiscardedSeqGap      = "discarded_seq_gap"
+	OrderbookReasonResnapshotStorm      = "resnapshot_storm"
 	OrderbookReasonInsertFailed         = "insert_failed"
-	OrderbookReasonResubscribeFailed    = "resubscribe_failed"
 )
 
 var (

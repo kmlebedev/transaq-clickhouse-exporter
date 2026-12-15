@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sort"
 	"strconv"
@@ -15,23 +16,27 @@ import (
 )
 
 const (
-	EnvOrderbookBatchSize  = "EXPORT_ORDERBOOK_BATCH_SIZE"
-	EnvOrderbookFlushMS    = "EXPORT_ORDERBOOK_FLUSH_MS"
-	EnvOrderbookSnapshotMS = "EXPORT_ORDERBOOK_SNAPSHOT_MS"
+	EnvOrderbookBatchSize        = "EXPORT_ORDERBOOK_BATCH_SIZE"
+	EnvOrderbookFlushMS          = "EXPORT_ORDERBOOK_FLUSH_MS"
+	EnvOrderbookSnapshotMS       = "EXPORT_ORDERBOOK_SNAPSHOT_MS"
+	EnvOrderbookInvalidThreshold = "EXPORT_ORDERBOOK_INVALID_THRESHOLD"
+	EnvOrderbookInvalidWindowMS  = "EXPORT_ORDERBOOK_INVALID_WINDOW_MS"
 
-	defaultOrderbookBatchSize  = 1000
-	defaultOrderbookFlushMS    = 500
-	defaultOrderbookSnapshotMS = 1000
+	defaultOrderbookBatchSize        = 1000
+	defaultOrderbookFlushMS          = 500
+	defaultOrderbookSnapshotMS       = 1000
+	defaultOrderbookInvalidThreshold = 5
+	defaultOrderbookInvalidWindowMS  = 60000
 
-	orderbookInsertTimeout      = 10 * time.Second
-	orderbookCloseTimeout       = 5 * time.Second
-	orderbookResubscribeTimeout = 30 * time.Second
+	orderbookInsertTimeout = 10 * time.Second
+	orderbookCloseTimeout  = 5 * time.Second
 )
 
 var (
-	errOrderbookWriterClosed   = errors.New("orderbook writer is closed")
-	errOrderbookInsertFailed   = errors.New("orderbook insert failed")
-	errOrderbookResubscribeErr = errors.New("orderbook resubscribe failed")
+	errOrderbookWriterClosed       = errors.New("orderbook writer is closed")
+	errOrderbookInsertFailed       = errors.New("orderbook insert failed")
+	errOrderbookResnapshotRequired = errors.New("orderbook resnapshot required: supervised reconnect")
+	errOrderbookResnapshotStorm    = errors.New("orderbook resnapshot storm")
 )
 
 type orderbookSettings struct {
@@ -61,16 +66,121 @@ func orderbookSettingsFromEnv() orderbookSettings {
 	}
 }
 
+type orderbookStormConfig struct {
+	Threshold int
+	Window    time.Duration
+}
+
+func orderbookStormSettingsFromEnv() orderbookStormConfig {
+	return orderbookStormConfig{
+		Threshold: orderbookPositiveEnvInt(EnvOrderbookInvalidThreshold, defaultOrderbookInvalidThreshold),
+		Window:    time.Duration(orderbookPositiveEnvInt(EnvOrderbookInvalidWindowMS, defaultOrderbookInvalidWindowMS)) * time.Millisecond,
+	}
+}
+
+var stormGlobalSymbol = Symbol{Board: "*", SecCode: "*"}
+
+type orderbookStormError struct {
+	Key    Symbol
+	Count  int
+	Window time.Duration
+	Detail string
+}
+
+func (e *orderbookStormError) Error() string {
+	return fmt.Sprintf("%s: key=%s:%s count=%d window=%s detail=%s",
+		errOrderbookResnapshotStorm, e.Key.Board, e.Key.SecCode, e.Count, e.Window, e.Detail)
+}
+
+func (e *orderbookStormError) Unwrap() error { return errOrderbookResnapshotStorm }
+
+// orderbookStormBreaker counts invalidations in a deterministic sliding
+// window per symbol (and a global key for session-status storms). A successful
+// snapshot intentionally does not clear the window so an alternating
+// snapshot/invalid storm cannot mask itself; decay happens only by window
+// expiry. Once tripped it stays tripped so the supervisor can stop a reconnect
+// storm instead of continuing automatically.
+type orderbookStormBreaker struct {
+	mu        sync.Mutex
+	threshold int
+	window    time.Duration
+	events    map[Symbol][]time.Time
+	tripped   *orderbookStormError
+}
+
+func newOrderbookStormBreaker(cfg orderbookStormConfig) *orderbookStormBreaker {
+	if cfg.Threshold <= 0 {
+		cfg.Threshold = defaultOrderbookInvalidThreshold
+	}
+	if cfg.Window <= 0 {
+		cfg.Window = defaultOrderbookInvalidWindowMS * time.Millisecond
+	}
+	return &orderbookStormBreaker{
+		threshold: cfg.Threshold,
+		window:    cfg.Window,
+		events:    make(map[Symbol][]time.Time),
+	}
+}
+
+func (b *orderbookStormBreaker) record(symbol Symbol, at time.Time, detail string) error {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.tripped != nil {
+		return b.tripped
+	}
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	cutoff := at.Add(-b.window)
+	existing := b.events[symbol]
+	kept := existing[:0]
+	for _, eventAt := range existing {
+		if eventAt.After(cutoff) {
+			kept = append(kept, eventAt)
+		}
+	}
+	kept = append(kept, at)
+	b.events[symbol] = kept
+	if len(kept) >= b.threshold {
+		b.tripped = &orderbookStormError{
+			Key: symbol, Count: len(kept), Window: b.window, Detail: detail,
+		}
+		return b.tripped
+	}
+	return nil
+}
+
+func (b *orderbookStormBreaker) recordAll(symbols []Symbol, at time.Time, detail string) error {
+	if b == nil {
+		return nil
+	}
+	seen := make(map[Symbol]struct{}, len(symbols))
+	var stormErr error
+	for _, symbol := range symbols {
+		if _, ok := seen[symbol]; ok {
+			continue
+		}
+		seen[symbol] = struct{}{}
+		if err := b.record(symbol, at, detail); err != nil && stormErr == nil {
+			stormErr = err
+		}
+	}
+	return stormErr
+}
+
 type orderbookWriterOptions struct {
-	BatchSize     int
-	FlushEvery    time.Duration
-	SnapshotEvery time.Duration
-	InsertTimeout time.Duration
-	CloseTimeout  time.Duration
-	Symbols       []Symbol
-	Resubscribe   func(context.Context, []Symbol) error
-	OnFatal       func(error)
-	Now           func() time.Time
+	BatchSize        int
+	FlushEvery       time.Duration
+	SnapshotEvery    time.Duration
+	InsertTimeout    time.Duration
+	CloseTimeout     time.Duration
+	OrderbookEnabled bool
+	OnFatal          func(error)
+	Now              func() time.Time
+	Breaker          *orderbookStormBreaker
 }
 
 type orderbookQueueKind uint8
@@ -146,17 +256,11 @@ type orderbookWriter struct {
 	err       error
 	fatal     bool
 
-	symbolsMu         sync.RWMutex
-	configuredSymbols []Symbol
-
-	books              map[bookKey]*orderbookBook
-	lastSeq            map[string]uint64
-	seenSession        map[string]bool
-	retiredSessions    map[string]bool
-	knownSymbols       map[Symbol]struct{}
-	pendingResubscribe bool
-	eventRows          []orderbookEventRow
-	snapshotRows       []orderbookSnapshotRow
+	seenQuotes   bool
+	books        map[bookKey]*orderbookBook
+	lastSeq      map[string]uint64
+	eventRows    []orderbookEventRow
+	snapshotRows []orderbookSnapshotRow
 }
 
 func newOrderbookWriter(opts orderbookWriterOptions) *orderbookWriter {
@@ -181,20 +285,20 @@ func newOrderbookWriter(opts orderbookWriterOptions) *orderbookWriter {
 	if opts.Now == nil {
 		opts.Now = func() time.Time { return time.Now().UTC() }
 	}
+	if opts.Breaker == nil {
+		opts.Breaker = newOrderbookStormBreaker(orderbookStormSettingsFromEnv())
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	writer := &orderbookWriter{
-		opts:            opts,
-		baseCtx:         ctx,
-		cancel:          cancel,
-		wake:            make(chan struct{}, 1),
-		stop:            make(chan struct{}),
-		done:            make(chan struct{}),
-		books:           make(map[bookKey]*orderbookBook),
-		lastSeq:         make(map[string]uint64),
-		retiredSessions: make(map[string]bool),
-		knownSymbols:    make(map[Symbol]struct{}),
+		opts:    opts,
+		baseCtx: ctx,
+		cancel:  cancel,
+		wake:    make(chan struct{}, 1),
+		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
+		books:   make(map[bookKey]*orderbookBook),
+		lastSeq: make(map[string]uint64),
 	}
-	writer.SetSymbols(opts.Symbols)
 	go writer.run()
 	return writer
 }
@@ -203,40 +307,15 @@ func (w *orderbookWriter) now() time.Time {
 	return w.opts.Now().UTC()
 }
 
-func (w *orderbookWriter) SetSymbols(symbols []Symbol) {
-	w.symbolsMu.Lock()
-	defer w.symbolsMu.Unlock()
-	w.configuredSymbols = dedupeSymbols(symbols)
+func (w *orderbookWriter) activeForOrderbook() bool {
+	return w.opts.OrderbookEnabled || w.seenQuotes || len(w.books) > 0
 }
 
-func (w *orderbookWriter) configuredSymbolsSnapshot() []Symbol {
-	w.symbolsMu.RLock()
-	defer w.symbolsMu.RUnlock()
-	out := make([]Symbol, len(w.configuredSymbols))
-	copy(out, w.configuredSymbols)
-	return out
-}
-
-func dedupeSymbols(symbols []Symbol) []Symbol {
-	seen := make(map[Symbol]struct{}, len(symbols))
-	out := make([]Symbol, 0, len(symbols))
-	for _, symbol := range symbols {
-		if symbol.Board == "" || symbol.SecCode == "" {
-			continue
-		}
-		if _, ok := seen[symbol]; ok {
-			continue
-		}
-		seen[symbol] = struct{}{}
-		out = append(out, symbol)
+func (w *orderbookWriter) recordInvalid(keys []Symbol, at time.Time, detail string) error {
+	if w.opts.Breaker == nil || len(keys) == 0 {
+		return nil
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Board != out[j].Board {
-			return out[i].Board < out[j].Board
-		}
-		return out[i].SecCode < out[j].SecCode
-	})
-	return out
+	return w.opts.Breaker.recordAll(keys, at, detail)
 }
 
 func (w *orderbookWriter) Push(event Event) error {
@@ -325,8 +404,6 @@ func (w *orderbookWriter) Close() error {
 		timeoutErr := fmt.Errorf("orderbook writer close timeout after %s", w.opts.CloseTimeout)
 		w.setFatal(timeoutErr)
 		w.cancel()
-		// Give the worker a short bounded grace period to observe the cancelled
-		// insert context and release its ClickHouse connection.
 		grace := time.NewTimer(100 * time.Millisecond)
 		defer grace.Stop()
 		select {
@@ -466,8 +543,15 @@ func (w *orderbookWriter) processItem(item orderbookQueueItem) error {
 		return w.processStatus(item.status, w.now())
 	case orderbookQueueSessionFailed:
 		now := w.now()
+		if !w.activeForOrderbook() {
+			return nil
+		}
+		reason := item.reason
+		if reason == "" {
+			reason = OrderbookReasonSessionError
+		}
 		meta := normalizeOrderbookMeta("", 0, now, now, 0, "", "", now)
-		return w.gapAllSessions(0, meta, item.reason, false, now)
+		return w.failSessionStatus("", meta, reason, now)
 	default:
 		return nil
 	}
@@ -490,122 +574,32 @@ func (w *orderbookWriter) sortedBookKeys() []bookKey {
 	return keys
 }
 
-func (w *orderbookWriter) resubscribeSymbols(extra ...Symbol) []Symbol {
-	set := make(map[Symbol]struct{})
-	for _, symbol := range w.configuredSymbolsSnapshot() {
-		set[symbol] = struct{}{}
-	}
-	for symbol := range w.knownSymbols {
-		set[symbol] = struct{}{}
-	}
-	for _, symbol := range extra {
-		if symbol.Board != "" && symbol.SecCode != "" {
-			set[symbol] = struct{}{}
-		}
-	}
-	out := make([]Symbol, 0, len(set))
-	for symbol := range set {
-		out = append(out, symbol)
-	}
-	return dedupeSymbols(out)
-}
-
-func (w *orderbookWriter) doResubscribe(symbols []Symbol) error {
-	if len(symbols) == 0 || w.opts.Resubscribe == nil {
-		return nil
-	}
-	log.Infof("TRANSAQ orderbook resubscribe: %d symbols", len(symbols))
-	ctx, cancel := context.WithTimeout(w.baseCtx, orderbookResubscribeTimeout)
-	defer cancel()
-	if err := w.opts.Resubscribe(ctx, symbols); err != nil {
-		if w.baseCtx.Err() != nil {
-			return fmt.Errorf("%w: %w", errOrderbookResubscribeErr, w.baseCtx.Err())
-		}
-		return fmt.Errorf("%w: %v", errOrderbookResubscribeErr, err)
-	}
-	return nil
-}
-
-func (w *orderbookWriter) completePendingResubscribe() error {
-	if !w.pendingResubscribe {
-		return nil
-	}
-	w.pendingResubscribe = false
-	return w.doResubscribe(w.resubscribeSymbols())
-}
-
 func (w *orderbookWriter) processStatus(event StatusEvent, now time.Time) error {
+	if !w.activeForOrderbook() {
+		return nil
+	}
 	meta := normalizeOrderbookMeta(event.SessionID, 0, event.ObservedAt, event.RecvTS, 0, "", "", now)
 	switch {
 	case event.Recover:
-		if event.SessionID != "" {
-			if err := w.gapSession(event.SessionID, 0, meta, OrderbookReasonRecover, false, now); err != nil {
-				return err
-			}
-		} else {
-			if err := w.gapAllSessions(0, meta, OrderbookReasonRecover, false, now); err != nil {
-				return err
-			}
-		}
-		w.pendingResubscribe = true
-		return nil
+		return w.failSessionStatus(event.SessionID, meta, OrderbookReasonRecover, now)
 	case event.Err != "" || !event.Connected:
-		w.pendingResubscribe = false
-		if event.SessionID != "" {
-			return w.gapSession(event.SessionID, 0, meta, OrderbookReasonSessionError, false, now)
-		}
-		return w.gapAllSessions(0, meta, OrderbookReasonSessionError, false, now)
+		return w.failSessionStatus(event.SessionID, meta, OrderbookReasonSessionError, now)
 	default:
-		return w.completePendingResubscribe()
-	}
-}
-
-func (w *orderbookWriter) gapOtherSessions(currentSession string, meta orderbookEventMeta, now time.Time) error {
-	sessions := make(map[string]struct{})
-	for key := range w.books {
-		if key.SessionID != currentSession {
-			sessions[key.SessionID] = struct{}{}
-		}
-	}
-	if len(sessions) == 0 {
 		return nil
 	}
-	ordered := make([]string, 0, len(sessions))
-	for session := range sessions {
-		ordered = append(ordered, session)
-	}
-	sort.Strings(ordered)
-	for _, session := range ordered {
-		if err := w.gapSession(session, 0, meta, OrderbookReasonSessionChanged, false, now); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
-func (w *orderbookWriter) gapAllSessions(gapSeq uint64, meta orderbookEventMeta, reason string, keepBooks bool, now time.Time) error {
-	sessions := make(map[string]struct{})
-	for key := range w.books {
-		sessions[key.SessionID] = struct{}{}
+func (w *orderbookWriter) failSessionStatus(sessionID string, meta orderbookEventMeta, reason string, now time.Time) error {
+	if reason == "" {
+		reason = OrderbookReasonSessionError
 	}
-	ordered := make([]string, 0, len(sessions))
-	for session := range sessions {
-		ordered = append(ordered, session)
+	var targets []*orderbookBook
+	keys := make([]Symbol, 0, 4)
+	if w.opts.OrderbookEnabled || w.seenQuotes || len(w.books) > 0 {
+		keys = append(keys, stormGlobalSymbol)
 	}
-	sort.Strings(ordered)
-	for _, session := range ordered {
-		sessionMeta := meta
-		sessionMeta.SessionID = session
-		if err := w.gapSession(session, gapSeq, sessionMeta, reason, keepBooks, now); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (w *orderbookWriter) gapSession(sessionID string, gapSeq uint64, meta orderbookEventMeta, reason string, keepBooks bool, now time.Time) error {
 	for _, key := range w.sortedBookKeys() {
-		if key.SessionID != sessionID {
+		if sessionID != "" && key.SessionID != sessionID {
 			continue
 		}
 		book := w.books[key]
@@ -613,32 +607,270 @@ func (w *orderbookWriter) gapSession(sessionID string, gapSeq uint64, meta order
 			continue
 		}
 		if book.synced {
-			if book.dirty {
-				if err := w.emitBookSnapshot(book, now); err != nil {
-					return err
-				}
-			}
-			seq := gapSeq
-			if seq == 0 {
-				seq = w.lastSeq[key.SessionID] + 1
-			}
-			if err := w.appendGapRow(book, meta, seq, reason, now); err != nil {
+			targets = append(targets, book)
+			keys = append(keys, Symbol{Board: key.Board, SecCode: key.SecCode})
+		}
+	}
+	stormErr := w.recordInvalid(keys, meta.ObservedAt, reason)
+	gapReason := reason
+	if stormErr != nil {
+		gapReason = OrderbookReasonResnapshotStorm
+	}
+	for _, book := range targets {
+		if book.dirty {
+			if err := w.emitBookSnapshot(book, now); err != nil {
 				return err
 			}
 		}
-		if keepBooks {
-			book.book.invalidate()
-			book.synced = false
-			book.dirty = false
-			book.lastMeta = meta
-		} else {
+	}
+	for _, book := range targets {
+		seq := w.lastSeq[book.key.SessionID] + 1
+		if err := w.appendGapRow(book, meta, seq, gapReason, now); err != nil {
+			return err
+		}
+	}
+	for _, key := range w.sortedBookKeys() {
+		if sessionID == "" || key.SessionID == sessionID {
 			delete(w.books, key)
 		}
 	}
-	if !keepBooks && sessionID != "" {
-		w.retiredSessions[sessionID] = true
+	if err := w.flushBuffered(true); err != nil {
+		return err
+	}
+	if stormErr != nil {
+		return stormErr
+	}
+	return fmt.Errorf("%w: %s", errOrderbookResnapshotRequired, reason)
+}
+
+func (w *orderbookWriter) hasOtherSessionBooks(currentSession string) bool {
+	for key := range w.books {
+		if key.SessionID != currentSession {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *orderbookWriter) failSessionChange(event QuotesEvent, meta orderbookEventMeta, now time.Time) error {
+	eventSymbol := Symbol{Board: event.Board, SecCode: event.SecCode}
+	var targets []*orderbookBook
+	keys := []Symbol{stormGlobalSymbol, eventSymbol}
+	for _, key := range w.sortedBookKeys() {
+		if key.SessionID == event.SessionID {
+			continue
+		}
+		book := w.books[key]
+		if book != nil && book.synced {
+			targets = append(targets, book)
+			keys = append(keys, Symbol{Board: key.Board, SecCode: key.SecCode})
+		}
+	}
+	stormErr := w.recordInvalid(keys, meta.ObservedAt, OrderbookReasonSessionChanged)
+	gapReason := OrderbookReasonSessionChanged
+	if stormErr != nil {
+		gapReason = OrderbookReasonResnapshotStorm
+	}
+	for _, book := range targets {
+		if book.dirty {
+			if err := w.emitBookSnapshot(book, now); err != nil {
+				return err
+			}
+		}
+	}
+	rawRows := rawRejectedEventRows(meta, orderbookKindSnapshot, OrderbookReasonSessionChanged, event.Levels)
+	if err := w.appendEventRows(rawRows); err != nil {
+		return err
+	}
+	for _, book := range targets {
+		seq := w.lastSeq[book.key.SessionID] + 1
+		if err := w.appendGapRow(book, meta, seq, gapReason, now); err != nil {
+			return err
+		}
+	}
+	for _, key := range w.sortedBookKeys() {
+		if key.SessionID != event.SessionID {
+			delete(w.books, key)
+		}
+	}
+	if err := w.flushBuffered(true); err != nil {
+		return err
+	}
+	if stormErr != nil {
+		return stormErr
+	}
+	return fmt.Errorf("%w: %s", errOrderbookResnapshotRequired, OrderbookReasonSessionChanged)
+}
+
+func (w *orderbookWriter) processQuotes(event QuotesEvent) error {
+	if event.SessionID == "" || event.Board == "" || event.SecCode == "" {
+		log.Warnf("TRANSAQ orderbook: quotes event with empty identity dropped (session=%q board=%q sec_code=%q)",
+			event.SessionID, event.Board, event.SecCode)
+		return nil
+	}
+	now := w.now()
+	meta := normalizeOrderbookMeta(event.SessionID, event.Seq, event.ObservedAt, event.RecvTS,
+		event.SecID, event.Board, event.SecCode, now)
+	w.seenQuotes = true
+	if w.hasOtherSessionBooks(event.SessionID) {
+		return w.failSessionChange(event, meta, now)
+	}
+
+	key := bookKey{SessionID: event.SessionID, Board: event.Board, SecCode: event.SecCode}
+	last := w.lastSeq[event.SessionID]
+	expected := last + 1
+	if event.Seq != expected {
+		log.Warnf("TRANSAQ orderbook: sequence gap on session %s board=%s sec_code=%s: expected %d got %d",
+			event.SessionID, event.Board, event.SecCode, expected, event.Seq)
+		return w.failSeqGap(event, meta, expected, now)
+	}
+	w.lastSeq[event.SessionID] = event.Seq
+
+	book := w.books[key]
+	if book == nil {
+		book = &orderbookBook{
+			key:      key,
+			secID:    event.SecID,
+			book:     newOrderbook(),
+			lastMeta: meta,
+		}
+		w.books[key] = book
+	}
+	if !book.synced {
+		next := newOrderbook()
+		if err := next.applySnapshot(event.Levels); err != nil {
+			return w.failBook(book, meta, orderbookKindSnapshot, orderbookInvalidReason(err), event.Levels, now)
+		}
+		book.book = next
+		book.synced = true
+		book.secID = event.SecID
+		book.lastMeta = meta
+		book.dirty = false
+		rawRows, err := rawEventRows(meta, orderbookKindSnapshot, event.Levels)
+		if err != nil {
+			return w.failBook(book, meta, orderbookKindSnapshot, orderbookInvalidReason(err), event.Levels, now)
+		}
+		if err := w.appendEventRows(rawRows); err != nil {
+			return err
+		}
+		book.lastSnapshotAt = now
+		return w.appendBookSnapshot(book, now)
+	}
+
+	if err := book.book.applyDelta(event.Levels); err != nil {
+		return w.failBook(book, meta, orderbookKindDelta, orderbookInvalidReason(err), event.Levels, now)
+	}
+	rawRows, err := rawEventRows(meta, orderbookKindDelta, event.Levels)
+	if err != nil {
+		return w.failBook(book, meta, orderbookKindDelta, orderbookInvalidReason(err), event.Levels, now)
+	}
+	book.secID = event.SecID
+	book.lastMeta = meta
+	book.dirty = true
+	if err := w.appendEventRows(rawRows); err != nil {
+		return err
+	}
+	if now.Sub(book.lastSnapshotAt) >= w.opts.SnapshotEvery {
+		return w.emitBookSnapshot(book, now)
 	}
 	return nil
+}
+
+func (w *orderbookWriter) failBook(book *orderbookBook, meta orderbookEventMeta, kind, cause string, levels []QuoteLevel, now time.Time) error {
+	symbol := Symbol{Board: book.key.Board, SecCode: book.key.SecCode}
+	keys := []Symbol{stormGlobalSymbol, symbol}
+	stormErr := w.recordInvalid(keys, meta.ObservedAt, cause)
+	gapReason := cause
+	if stormErr != nil {
+		gapReason = OrderbookReasonResnapshotStorm
+	}
+	if book.dirty {
+		if err := w.emitBookSnapshot(book, now); err != nil {
+			return err
+		}
+	}
+	if err := w.appendEventRows(rawRejectedEventRows(meta, kind, cause, levels)); err != nil {
+		return err
+	}
+	if err := w.appendGapRow(book, meta, meta.Seq, gapReason, now); err != nil {
+		return err
+	}
+	delete(w.books, book.key)
+	if err := w.flushBuffered(true); err != nil {
+		return err
+	}
+	if stormErr != nil {
+		return stormErr
+	}
+	return fmt.Errorf("%w: %s", errOrderbookResnapshotRequired, cause)
+}
+
+func (w *orderbookWriter) failSeqGap(event QuotesEvent, meta orderbookEventMeta, expected uint64, now time.Time) error {
+	reason := fmt.Sprintf("seq_gap:expected=%d:got=%d", expected, event.Seq)
+	eventSymbol := Symbol{Board: event.Board, SecCode: event.SecCode}
+	keys := []Symbol{stormGlobalSymbol, eventSymbol}
+	var targets []*orderbookBook
+	for _, key := range w.sortedBookKeys() {
+		if key.SessionID != event.SessionID {
+			continue
+		}
+		book := w.books[key]
+		if book == nil || !book.synced {
+			continue
+		}
+		targets = append(targets, book)
+		keys = append(keys, Symbol{Board: key.Board, SecCode: key.SecCode})
+	}
+	stormErr := w.recordInvalid(keys, meta.ObservedAt, reason)
+	gapReason := reason
+	if stormErr != nil {
+		gapReason = OrderbookReasonResnapshotStorm
+	}
+
+	eventKind := orderbookKindSnapshot
+	eventKey := bookKey{SessionID: event.SessionID, Board: event.Board, SecCode: event.SecCode}
+	if current := w.books[eventKey]; current != nil && current.synced {
+		eventKind = orderbookKindDelta
+	}
+	for _, book := range targets {
+		if book.dirty {
+			if err := w.emitBookSnapshot(book, now); err != nil {
+				return err
+			}
+		}
+	}
+	if err := w.appendEventRows(rawRejectedEventRows(meta, eventKind, OrderbookReasonDiscardedSeqGap, event.Levels)); err != nil {
+		return err
+	}
+	emitted := make(map[Symbol]struct{}, len(targets))
+	for _, book := range targets {
+		if err := w.appendGapRow(book, meta, expected, gapReason, now); err != nil {
+			return err
+		}
+		emitted[Symbol{Board: book.key.Board, SecCode: book.key.SecCode}] = struct{}{}
+	}
+	if _, ok := emitted[eventSymbol]; !ok {
+		ephemeral := &orderbookBook{
+			key:      eventKey,
+			secID:    event.SecID,
+			lastMeta: meta,
+		}
+		if err := w.appendGapRow(ephemeral, meta, expected, gapReason, now); err != nil {
+			return err
+		}
+	}
+	for _, key := range w.sortedBookKeys() {
+		if key.SessionID == event.SessionID {
+			delete(w.books, key)
+		}
+	}
+	if err := w.flushBuffered(true); err != nil {
+		return err
+	}
+	if stormErr != nil {
+		return stormErr
+	}
+	return fmt.Errorf("%w: %s", errOrderbookResnapshotRequired, gapReason)
 }
 
 func (w *orderbookWriter) appendGapRow(book *orderbookBook, meta orderbookEventMeta, seq uint64, reason string, now time.Time) error {
@@ -665,115 +897,6 @@ func (w *orderbookWriter) appendGapRow(book *orderbookBook, meta orderbookEventM
 		Reason:        reason,
 	}
 	return w.appendEventRows([]orderbookEventRow{row})
-}
-
-func (w *orderbookWriter) processQuotes(event QuotesEvent) error {
-	if event.SessionID == "" || event.Board == "" || event.SecCode == "" {
-		log.Warnf("TRANSAQ orderbook: quotes event with empty identity dropped (session=%q board=%q sec_code=%q)",
-			event.SessionID, event.Board, event.SecCode)
-		return nil
-	}
-	now := w.now()
-	meta := normalizeOrderbookMeta(event.SessionID, event.Seq, event.ObservedAt, event.RecvTS,
-		event.SecID, event.Board, event.SecCode, now)
-	if w.retiredSessions[event.SessionID] {
-		log.Warnf("TRANSAQ orderbook: stale quote frame for retired session %s dropped", event.SessionID)
-		return nil
-	}
-	if err := w.gapOtherSessions(event.SessionID, meta, now); err != nil {
-		return err
-	}
-
-	last := w.lastSeq[event.SessionID]
-	expected := last + 1
-	if event.Seq != expected {
-		log.Warnf("TRANSAQ orderbook: sequence gap on session %s board=%s sec_code=%s: expected %d got %d",
-			event.SessionID, event.Board, event.SecCode, expected, event.Seq)
-		w.knownSymbols[Symbol{Board: event.Board, SecCode: event.SecCode}] = struct{}{}
-		if err := w.gapSession(event.SessionID, expected, meta, OrderbookReasonSeqGap, true, now); err != nil {
-			return err
-		}
-		if event.Seq > last {
-			w.lastSeq[event.SessionID] = event.Seq
-		}
-		return w.doResubscribe(w.resubscribeSymbols())
-	}
-
-	w.lastSeq[event.SessionID] = event.Seq
-	if err := w.completePendingResubscribe(); err != nil {
-		return err
-	}
-
-	symbol := Symbol{Board: event.Board, SecCode: event.SecCode}
-	w.knownSymbols[symbol] = struct{}{}
-	key := bookKey{SessionID: event.SessionID, Board: event.Board, SecCode: event.SecCode}
-	book := w.books[key]
-	if book == nil {
-		book = &orderbookBook{
-			key:      key,
-			secID:    event.SecID,
-			book:     newOrderbook(),
-			lastMeta: meta,
-		}
-		w.books[key] = book
-	}
-	if !book.synced {
-		next := newOrderbook()
-		if err := next.applySnapshot(event.Levels); err != nil {
-			return w.invalidateBook(book, meta, event.Seq, orderbookInvalidReason(err), now)
-		}
-		book.book = next
-		book.synced = true
-		book.secID = event.SecID
-		book.lastMeta = meta
-		book.dirty = false
-		rawRows, err := rawEventRows(meta, orderbookKindSnapshot, event.Levels)
-		if err != nil {
-			return w.invalidateBook(book, meta, event.Seq, orderbookInvalidReason(err), now)
-		}
-		if err := w.appendEventRows(rawRows); err != nil {
-			return err
-		}
-		book.lastSnapshotAt = now
-		return w.appendBookSnapshot(book, now)
-	}
-
-	if err := book.book.applyDelta(event.Levels); err != nil {
-		return w.invalidateBook(book, meta, event.Seq, orderbookInvalidReason(err), now)
-	}
-	rawRows, err := rawEventRows(meta, orderbookKindDelta, event.Levels)
-	if err != nil {
-		return w.invalidateBook(book, meta, event.Seq, orderbookInvalidReason(err), now)
-	}
-	book.secID = event.SecID
-	book.lastMeta = meta
-	book.dirty = true
-	if err := w.appendEventRows(rawRows); err != nil {
-		return err
-	}
-	if now.Sub(book.lastSnapshotAt) >= w.opts.SnapshotEvery {
-		return w.emitBookSnapshot(book, now)
-	}
-	return nil
-}
-
-func (w *orderbookWriter) invalidateBook(book *orderbookBook, meta orderbookEventMeta, gapSeq uint64, reason string, now time.Time) error {
-	if book.dirty {
-		if err := w.emitBookSnapshot(book, now); err != nil {
-			return err
-		}
-	}
-	if err := w.appendGapRow(book, meta, gapSeq, reason, now); err != nil {
-		return err
-	}
-	book.book.invalidate()
-	book.synced = false
-	book.dirty = false
-	book.lastMeta = meta
-	if meta.SecID != 0 {
-		book.secID = meta.SecID
-	}
-	return w.doResubscribe([]Symbol{{Board: book.key.Board, SecCode: book.key.SecCode}})
 }
 
 func rawEventRows(meta orderbookEventMeta, kind string, levels []QuoteLevel) ([]orderbookEventRow, error) {
@@ -822,6 +945,57 @@ func rawEventRows(meta orderbookEventMeta, kind string, levels []QuoteLevel) ([]
 		}
 	}
 	return rows, nil
+}
+
+// rawRejectedEventRows preserves the raw observation of a rejected frame
+// without applying it to the book. It never panics or invents values: an
+// unrepresentable yield becomes NULL and adds an explicit reason suffix.
+func rawRejectedEventRows(meta orderbookEventMeta, kind, reason string, levels []QuoteLevel) []orderbookEventRow {
+	if reason == "" {
+		reason = OrderbookReasonInvalidLevel
+	}
+	rows := make([]orderbookEventRow, 0, len(levels)*2)
+	for _, level := range levels {
+		for _, side := range []struct {
+			label string
+			qty   int64
+		}{
+			{label: OrderbookSideBid, qty: level.Buy},
+			{label: OrderbookSideAsk, qty: level.Sell},
+		} {
+			if side.qty == 0 {
+				continue
+			}
+			rowReason := reason
+			var yield *int32
+			if level.YieldValid {
+				if int64(level.Yield) < math.MinInt32 || int64(level.Yield) > math.MaxInt32 {
+					rowReason = reason + ":yield_overflow"
+				} else {
+					value := int32(level.Yield)
+					yield = &value
+				}
+			}
+			rows = append(rows, orderbookEventRow{
+				SchemaVersion: orderbookSchemaVersion,
+				ObservedAt:    meta.ObservedAt,
+				RecvTS:        meta.RecvTS,
+				SessionID:     meta.SessionID,
+				Seq:           meta.Seq,
+				Board:         meta.Board,
+				SecCode:       meta.SecCode,
+				SecID:         meta.SecID,
+				Kind:          kind,
+				Side:          side.label,
+				Price:         level.Price,
+				Qty:           side.qty,
+				Source:        level.Source,
+				Yield:         yield,
+				Reason:        rowReason,
+			})
+		}
+	}
+	return rows
 }
 
 func (w *orderbookWriter) appendEventRows(rows []orderbookEventRow) error {
