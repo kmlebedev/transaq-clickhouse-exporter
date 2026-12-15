@@ -3,6 +3,7 @@
 # Запускается в торговую сессию: baseline -> SIGHUP (дневная загрузка без
 # разрыва сессии) -> после нагрузки. Сырые окна журнала сохраняются в OUT.
 set -u
+export TZ=Europe/Moscow
 
 SERVICE="${TCE_SERVICE:-transaq-clickhouse-exporter.service}"
 OUT="${TCE_LATENCY_REPORT:-/root/transaq-latency-report.txt}"

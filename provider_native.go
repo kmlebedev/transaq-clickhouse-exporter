@@ -6,7 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -114,7 +114,8 @@ func nativeConfigFromEnv() (native.ClientConfig, error) {
 	}
 	historyConcurrency, err := nativeHistoryConcurrencyFromEnv()
 	if err != nil {
-		return native.ClientConfig{}, err
+		log.Warnf("invalid TRANSAQ_HISTORY_CONCURRENCY: %v; using default", err)
+		historyConcurrency = 0
 	}
 	return native.ClientConfig{
 		Address:            net.JoinHostPort(host, port),
@@ -133,15 +134,7 @@ func nativeConfigFromEnv() (native.ClientConfig, error) {
 }
 
 func nativeHistoryConcurrencyFromEnv() (int, error) {
-	value := os.Getenv("TRANSAQ_HISTORY_CONCURRENCY")
-	if value == "" {
-		return 0, nil
-	}
-	n, err := strconv.Atoi(value)
-	if err != nil || n < -1 {
-		return 0, fmt.Errorf("TRANSAQ_HISTORY_CONCURRENCY must be -1 or a non-negative integer, got %q", value)
-	}
-	return n, nil
+	return historyConcurrencyFromEnv()
 }
 
 func init() { RegisterProvider(backendNative, newNativeProvider) }
@@ -267,6 +260,14 @@ func (s *nativeSession) History(ctx context.Context, req HistoryRequest) ([]Cand
 	})
 	if err != nil {
 		return nil, err
+	}
+	if len(candles.Warnings) > 0 {
+		log.Warnf("native history %s period %d: %s", req.Symbol, req.Period, strings.Join(candles.Warnings, "; "))
+	}
+	if candles.Status == 3 {
+		log.Warnf("native history %s period %d: no data (status=3)", req.Symbol, req.Period)
+	} else if candles.Status != 0 {
+		log.Debugf("native history %s period %d status=%d", req.Symbol, req.Period, candles.Status)
 	}
 	return candlesFromModel(candles.Items), nil
 }
@@ -521,6 +522,9 @@ func secInfoFromModel(info model.SecInfo) SecInfo {
 func candlesFromModel(items []model.Candle) []Candle {
 	out := make([]Candle, 0, len(items))
 	for _, candle := range items {
+		if !validCandleTime(candle.Time) {
+			continue
+		}
 		out = append(out, Candle{
 			Time:   candle.Time,
 			Open:   candle.Open.Float64(),

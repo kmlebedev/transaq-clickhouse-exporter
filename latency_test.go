@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 )
@@ -43,8 +44,65 @@ func TestLatencyTracerSampling(t *testing.T) {
 		t.Fatalf("feed lag=%s", s.feedToReceive)
 	}
 	tracer.Flush(ack)
+	if len(tracer.items) != 1 {
+		t.Fatalf("same-window flush dropped %d samples", len(tracer.items))
+	}
+	tracer.Flush(ack.Add(time.Minute))
 	if len(tracer.items) != 0 {
-		t.Fatalf("flush left %d samples", len(tracer.items))
+		t.Fatalf("next-window flush left %d samples", len(tracer.items))
+	}
+	tracer.Observe([]tradeRow{row}, ack.Add(2*time.Minute))
+	tracer.FlushAll()
+	if len(tracer.items) != 0 {
+		t.Fatalf("FlushAll left %d samples", len(tracer.items))
+	}
+}
+
+func TestLatencyTracerCapsSamplesAndTracksDropped(t *testing.T) {
+	oldMax := maxLatencySamplesPerWindow
+	maxLatencySamplesPerWindow = 2
+	t.Cleanup(func() { maxLatencySamplesPerWindow = oldMax })
+
+	tracer := newLatencyTracer()
+	ack := time.Date(2026, time.December, 15, 10, 0, 1, 0, moscowLocation)
+	rows := []tradeRow{
+		{ReceivedAt: ack.Add(-100 * time.Millisecond), EnqueuedAt: ack.Add(-90 * time.Millisecond)},
+		{ReceivedAt: ack.Add(-100 * time.Millisecond), EnqueuedAt: ack.Add(-90 * time.Millisecond)},
+		{ReceivedAt: ack.Add(-100 * time.Millisecond), EnqueuedAt: ack.Add(-90 * time.Millisecond)},
+	}
+	tracer.Observe(rows, ack)
+	if len(tracer.items) != 2 || tracer.dropped != 1 {
+		t.Fatalf("items=%d dropped=%d, want 2/1", len(tracer.items), tracer.dropped)
+	}
+	tracer.FlushAll()
+	if len(tracer.items) != 0 || tracer.dropped != 0 {
+		t.Fatalf("flush left items=%d dropped=%d", len(tracer.items), tracer.dropped)
+	}
+}
+
+func TestLatencyTracerConcurrentObserveAndFlush(t *testing.T) {
+	tracer := newLatencyTracer()
+	ack := time.Date(2026, time.December, 15, 10, 0, 1, 0, moscowLocation)
+	row := tradeRow{
+		Time:       ack.Add(-2 * time.Second),
+		ReceivedAt: ack.Add(-100 * time.Millisecond),
+		EnqueuedAt: ack.Add(-90 * time.Millisecond),
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				tracer.Observe([]tradeRow{row}, ack)
+				tracer.Flush(ack.Add(time.Minute))
+			}
+		}()
+	}
+	wg.Wait()
+	tracer.FlushAll()
+	if len(tracer.items) != 0 {
+		t.Fatalf("concurrent flush left %d samples", len(tracer.items))
 	}
 }
 
@@ -63,19 +121,21 @@ func TestExportConfigDailyAndLatencyFlags(t *testing.T) {
 	if cfg.DailyHistory || cfg.DailyHistoryCnt != defaultDailyHistoryCount || cfg.LatencyTrace {
 		t.Fatalf("bounded cfg=%+v", cfg)
 	}
+	t.Setenv("EXPORT_DAILY_HISTORY_COUNT", "1")
+	if got := exportConfigFromEnv().DailyHistoryCnt; got != defaultDailyHistoryCount {
+		t.Fatalf("count=1 accepted: %d", got)
+	}
 }
 
 func TestWaitDailyHistoryTrigger(t *testing.T) {
-	select {
-	case <-dailyHistoryTrigger:
-	default:
-	}
+	trigger, unregister := registerDailyHistoryTrigger()
+	defer unregister()
 	started := time.Now()
 	go func() {
 		time.Sleep(10 * time.Millisecond)
 		triggerDailyHistory()
 	}()
-	if err := waitDailyHistory(context.Background(), time.Hour); err != nil {
+	if _, err := waitDailyHistory(context.Background(), time.Hour, trigger, nil); err != nil {
 		t.Fatal(err)
 	}
 	if time.Since(started) > time.Second {

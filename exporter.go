@@ -9,7 +9,99 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-const historyWorkerCount = 4
+const (
+	historyWorkerCount    = 4
+	regularHistoryTimeout = 5 * time.Minute
+)
+
+var currentTime = time.Now
+
+type limitedHistorySource struct {
+	source HistorySource
+	slots  chan struct{}
+}
+
+func newLimitedHistorySource(source HistorySource, limit int) HistorySource {
+	if source == nil || limit <= 0 {
+		return source
+	}
+	return &limitedHistorySource{source: source, slots: make(chan struct{}, limit)}
+}
+
+func (s *limitedHistorySource) History(ctx context.Context, req HistoryRequest) ([]Candle, error) {
+	select {
+	case s.slots <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-s.slots }()
+	return s.source.History(ctx, req)
+}
+
+func historySessionConcurrency() int {
+	limit, err := historyConcurrencyFromEnv()
+	if err != nil || limit == 0 {
+		return historyWorkerCount
+	}
+	if limit < 0 {
+		return 0
+	}
+	return limit
+}
+
+func historyWorkerAllocation(limit int, hasRegular, hasDaily bool) (int, int) {
+	regular, daily := historyWorkerCount, historyWorkerCount
+	if limit <= 0 {
+		return regular, daily
+	}
+	effective := limit
+	if effective > 2*historyWorkerCount {
+		effective = 2 * historyWorkerCount
+	}
+	switch {
+	case hasRegular && hasDaily:
+		daily = effective / 2
+		if daily < 1 {
+			daily = 1
+		}
+		regular = effective - daily
+		if regular < 1 {
+			regular = 1
+		}
+	case hasRegular:
+		regular = limit
+	case hasDaily:
+		daily = limit
+	}
+	if regular > historyWorkerCount {
+		regular = historyWorkerCount
+	}
+	if daily > historyWorkerCount {
+		daily = historyWorkerCount
+	}
+	return regular, daily
+}
+
+func excludeDailyHistoryCovered(plan exportPlan) exportPlan {
+	if len(plan.History) == 0 || len(plan.AllTrades) == 0 {
+		return plan
+	}
+	covered := make(map[Symbol]struct{}, len(plan.AllTrades))
+	for _, security := range plan.AllTrades {
+		covered[security.Symbol()] = struct{}{}
+	}
+	filtered := plan.History[:0]
+	for _, request := range plan.History {
+		if request.Kind.Period == 86400 {
+			if _, exists := covered[request.Security.Symbol()]; exists {
+				continue
+			}
+		}
+		filtered = append(filtered, request)
+	}
+	plan.History = filtered
+	return plan
+}
 
 // reconnectConfig controls the provider reopen backoff.
 type reconnectConfig struct {
@@ -133,6 +225,9 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 			}
 		}
 	}
+	if cfg.DailyHistory {
+		plan = excludeDailyHistoryCovered(plan)
+	}
 	if hasCatalog && canSubscribe {
 		if err := checkSubscriptions(catalogSize, len(plan.AllTrades), len(plan.Quotations)); err != nil {
 			return err
@@ -172,47 +267,75 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 		log.Infof("TRANSAQ subscriptions restored")
 	}
 
+	dailyCandidates := newDailyHistoryCandidates(plan.AllTrades)
+	var dailyTrigger chan struct{}
 	dispatcher := newEventDispatcher(ctx, cfg, subscriber, plan.Subscription().AllTrades)
 	defer dispatcher.Close()
 	subscribedIDs := newSecIDSet(plan.subscribedSecIDs())
 	if hasCatalog {
 		dispatcher.catalogAdded = func(added []Security) error {
-			return subscribeLateCatalog(ctx, session, cfg, catalogSource.Catalog().CandleKinds, added, subscribedIDs)
+			latePlan, err := subscribeLateCatalog(ctx, session, cfg, catalogSource.Catalog().CandleKinds, added, subscribedIDs)
+			if err != nil {
+				return err
+			}
+			if cfg.DailyHistory {
+				dailyCandidates.add(latePlan.AllTrades)
+			}
+			return nil
 		}
 	}
 
+	historySource, hasHistorySource := session.(HistorySource)
+	historyLimit := historySessionConcurrency()
+	if hasHistorySource {
+		historySource = newLimitedHistorySource(historySource, historyLimit)
+	}
+	hasRegularHistory := hasCatalog && len(plan.History) > 0 && hasHistorySource
+	var dailyKind CandleKind
+	hasDailyKind := false
+	if hasCatalog && cfg.DailyHistory && hasHistorySource {
+		dailyKind, hasDailyKind = dailyCandleKind(catalogSource.Catalog().CandleKinds)
+		if !hasDailyKind {
+			log.Warn("Daily history enabled, but catalog has no candle kind with period=86400")
+		}
+	}
+	hasDailyHistory := hasCatalog && cfg.DailyHistory && hasHistorySource && hasDailyKind
+	regularWorkers, dailyWorkers := historyWorkerAllocation(historyLimit, hasRegularHistory, hasDailyHistory)
 	historyCtx, cancelHistory := context.WithCancel(ctx)
 	var historyWG sync.WaitGroup
 	if hasCatalog && len(plan.History) > 0 {
-		if source, ok := session.(HistorySource); ok {
+		if hasHistorySource {
 			historyWG.Add(1)
 			go func() {
 				defer historyWG.Done()
-				runHistoryRequests(historyCtx, source, plan, dispatcher.WriteCandles)
+				runHistoryRequests(historyCtx, historySource, plan, dispatcher.WriteCandles, regularWorkers)
 			}()
 		} else {
 			log.Debugf("provider %T cannot serve history; %d requests skipped", session, len(plan.History))
 		}
 	}
-	if hasCatalog && cfg.DailyHistory && len(plan.AllTrades) > 0 {
-		if source, ok := session.(HistorySource); ok {
-			if kind, found := dailyCandleKind(catalogSource.Catalog().CandleKinds); found {
+	if hasCatalog && cfg.DailyHistory {
+		if hasHistorySource {
+			if hasDailyKind {
+				var unregister func()
+				dailyTrigger, unregister = registerDailyHistoryTrigger()
+				defer unregister()
 				historyWG.Add(1)
 				go func() {
 					defer historyWG.Done()
 					runDailyHistoryLoop(
 						historyCtx,
-						source,
-						plan.AllTrades,
-						kind,
+						historySource,
+						dailyCandidates,
+						dailyKind,
 						cfg.DailyHistoryCnt,
 						defaultHistoryTimeout,
-						time.Now,
+						currentTime,
+						dailyTrigger,
 						dispatcher.WriteCandles,
+						dailyWorkers,
 					)
 				}()
-			} else {
-				log.Warn("Daily history enabled, but catalog has no candle kind with period=86400")
 			}
 		} else {
 			log.Debugf("provider %T cannot serve daily history; %d candidates skipped", session, len(plan.AllTrades))
@@ -227,7 +350,7 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 	return runErr
 }
 
-func runHistoryRequests(ctx context.Context, source HistorySource, plan exportPlan, write func(secCode string, period int, items []Candle)) {
+func runHistoryRequests(ctx context.Context, source HistorySource, plan exportPlan, write func(secCode string, period int, items []Candle), workerCount int) {
 	const maxHistoryCount = 65535 // the native RQ_HISTORY count is uint16
 	count, reset := plan.CandleCount, true
 	if count < 0 {
@@ -237,14 +360,17 @@ func runHistoryRequests(ctx context.Context, source HistorySource, plan exportPl
 		log.Warnf("EXPORT_CANDLE_COUNT=%d exceeds %d; clamped", count, maxHistoryCount)
 		count = maxHistoryCount
 	}
+	if workerCount <= 0 {
+		workerCount = historyWorkerCount
+	}
 	queue := make(chan historyRequest)
 	var workers sync.WaitGroup
-	for i := 0; i < historyWorkerCount; i++ {
+	for i := 0; i < workerCount; i++ {
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
 			for request := range queue {
-				candles, err := historyWithRetry(ctx, source, request, count, reset, defaultHistoryTimeout)
+				candles, err := historyWithRetry(ctx, source, request, count, reset, regularHistoryTimeout)
 				if err != nil {
 					if ctx.Err() == nil {
 						log.Warnf("gethistorydata %s period %d: %v", request.Security.Symbol(), request.Kind.ID, err)

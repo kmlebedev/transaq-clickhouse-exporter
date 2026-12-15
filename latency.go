@@ -18,10 +18,13 @@ type latencySample struct {
 	hasFeedToReceive bool
 }
 
+var maxLatencySamplesPerWindow = 50000
+
 type latencyTracer struct {
-	mu     sync.Mutex
-	window time.Time
-	items  []latencySample
+	mu      sync.Mutex
+	window  time.Time
+	items   []latencySample
+	dropped int
 }
 
 func newLatencyTracer() *latencyTracer {
@@ -61,7 +64,11 @@ func (t *latencyTracer) Observe(rows []tradeRow, ackAt time.Time) {
 			sample.feedToReceive = received.Sub(row.Time)
 			sample.hasFeedToReceive = true
 		}
-		t.items = append(t.items, sample)
+		if len(t.items) < maxLatencySamplesPerWindow {
+			t.items = append(t.items, sample)
+		} else {
+			t.dropped++
+		}
 	}
 	t.mu.Unlock()
 }
@@ -70,8 +77,20 @@ func (t *latencyTracer) Flush(now time.Time) {
 	if t == nil {
 		return
 	}
+	window := now.UTC().Truncate(time.Minute)
 	t.mu.Lock()
-	_ = now
+	defer t.mu.Unlock()
+	if t.window.IsZero() || !window.After(t.window) {
+		return
+	}
+	t.flushLocked()
+}
+
+func (t *latencyTracer) FlushAll() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
 	t.flushLocked()
 	t.mu.Unlock()
 }
@@ -79,12 +98,15 @@ func (t *latencyTracer) Flush(now time.Time) {
 func (t *latencyTracer) flushLocked() {
 	if len(t.items) == 0 {
 		t.window = time.Time{}
+		t.dropped = 0
 		return
 	}
 	items := t.items
 	window := t.window
+	dropped := t.dropped
 	t.items = nil
 	t.window = time.Time{}
+	t.dropped = 0
 
 	var feed, receiveToEnqueue, receiveToAck, enqueueToAck []time.Duration
 	for _, item := range items {
@@ -96,9 +118,10 @@ func (t *latencyTracer) flushLocked() {
 		enqueueToAck = append(enqueueToAck, item.enqueueToAck)
 	}
 	log.Infof(
-		"LATENCY live_trades window=%s count=%d feed_recv_ms=%s recv_enqueue_ms=%s receive_ack_ms=%s enqueue_ack_ms=%s",
+		"LATENCY live_trades window=%s count=%d dropped=%d feed_recv_ms=%s recv_enqueue_ms=%s receive_ack_ms=%s enqueue_ack_ms=%s",
 		window.In(moscowLocation).Format(time.RFC3339),
 		len(items),
+		dropped,
 		formatLatency(feed),
 		formatLatency(receiveToEnqueue),
 		formatLatency(receiveToAck),

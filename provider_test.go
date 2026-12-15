@@ -67,11 +67,27 @@ func TestGRPCProviderConfigValidation(t *testing.T) {
 
 func TestNativeConfigFromEnv(t *testing.T) {
 	setTransaqEnv(t)
+	t.Setenv("TRANSAQ_HISTORY_CONCURRENCY", "2")
 	cfg, err := nativeConfigFromEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if cfg.Address != "127.0.0.1:3900" || cfg.Login != "TESTLOGIN" || !cfg.MicexRegisters {
 		t.Fatalf("config = %+v", cfg)
+	}
+	if cfg.HistoryConcurrency != 2 {
+		t.Fatalf("history concurrency = %d, want 2", cfg.HistoryConcurrency)
+	}
+}
+
+func TestNativeConfigInvalidHistoryConcurrencyFallsBack(t *testing.T) {
+	setTransaqEnv(t)
+	t.Setenv("TRANSAQ_HISTORY_CONCURRENCY", "-2")
+	cfg, err := nativeConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.HistoryConcurrency != 0 {
+		t.Fatalf("history concurrency = %d, want default 0", cfg.HistoryConcurrency)
 	}
 }

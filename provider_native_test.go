@@ -313,6 +313,17 @@ func TestNativeProviderDialError(t *testing.T) {
 	}
 }
 
+func TestCandlesFromModelSkipsInvalidTime(t *testing.T) {
+	items := []model.Candle{
+		{Open: model.Decimal{Units: 100, Scale: 2}},
+		{Time: time.Unix(100, 0).UTC(), Open: model.Decimal{Units: 100, Scale: 2}},
+	}
+	candles := candlesFromModel(items)
+	if len(candles) != 1 || !candles[0].Time.Equal(time.Unix(100, 0).UTC()) {
+		t.Fatalf("candles = %+v", candles)
+	}
+}
+
 func TestNativeSessionHistory(t *testing.T) {
 	session, fake := newTestNativeSession(t)
 	fake.history = model.Candles{Items: []model.Candle{{

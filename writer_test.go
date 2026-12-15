@@ -15,7 +15,7 @@ func TestTradeBatcherFlushesOnClose(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	batcher := newTradeBatcher(ctx, time.Hour)
+	batcher := newTradeBatcher(ctx, time.Hour, nil)
 	batcher.Write(TradeEvent{
 		SecID: 1, SecCode: "SBER", Board: "TQBR", TradeNo: 1,
 		Time: time.Unix(100, 0).UTC(), Price: 100, Quantity: 2, BuySell: "B",
@@ -72,6 +72,39 @@ func (f *fakeHistorySource) History(_ context.Context, req HistoryRequest) ([]Ca
 	return f.candles, f.err
 }
 
+type deadlineCheckingSource struct {
+	mu       sync.Mutex
+	deadline time.Time
+}
+
+func (s *deadlineCheckingSource) History(ctx context.Context, _ HistoryRequest) ([]Candle, error) {
+	deadline, _ := ctx.Deadline()
+	s.mu.Lock()
+	s.deadline = deadline
+	s.mu.Unlock()
+	return nil, nil
+}
+
+func TestRunHistoryRequestsHasGenerousDeadline(t *testing.T) {
+	source := &deadlineCheckingSource{}
+	plan := exportPlan{
+		CandleCount: 10,
+		History: []historyRequest{{
+			Security: Security{SecID: 1, SecCode: "SBER", Board: "TQBR"},
+			Kind:     CandleKind{ID: 2, Period: 300},
+		}},
+	}
+	runHistoryRequests(context.Background(), source, plan, func(string, int, []Candle) {}, historyWorkerCount)
+	source.mu.Lock()
+	defer source.mu.Unlock()
+	if source.deadline.IsZero() {
+		t.Fatal("regular history request got no deadline")
+	}
+	if remaining := time.Until(source.deadline); remaining <= defaultHistoryTimeout {
+		t.Fatalf("regular history deadline %s is not generous", remaining)
+	}
+}
+
 func TestRunHistoryRequestsWritesCandles(t *testing.T) {
 	source := &fakeHistorySource{candles: []Candle{{
 		Time: time.Unix(100, 0).UTC(), Open: 1, Close: 2, High: 3, Low: 0.5, Volume: 10,
@@ -92,7 +125,7 @@ func TestRunHistoryRequestsWritesCandles(t *testing.T) {
 		defer mu.Unlock()
 		gotCode, gotPeriod = secCode, period
 		got = candleRows(secCode, period, items)
-	})
+	}, historyWorkerCount)
 	if len(source.requests) != 1 {
 		t.Fatalf("requests = %+v", source.requests)
 	}
@@ -114,14 +147,14 @@ func TestRunHistoryRequestsAllCandlesAndClamp(t *testing.T) {
 			Kind:     CandleKind{ID: 1},
 		}},
 	}
-	runHistoryRequests(context.Background(), source, plan, func(string, int, []Candle) {})
+	runHistoryRequests(context.Background(), source, plan, func(string, int, []Candle) {}, historyWorkerCount)
 	if source.requests[0].Count != 0 || source.requests[0].Reset {
 		t.Fatalf("all-history request = %+v", source.requests[0])
 	}
 
 	source = &fakeHistorySource{}
 	plan.CandleCount = 70000
-	runHistoryRequests(context.Background(), source, plan, func(string, int, []Candle) {})
+	runHistoryRequests(context.Background(), source, plan, func(string, int, []Candle) {}, historyWorkerCount)
 	if source.requests[0].Count != 65535 {
 		t.Fatalf("count = %d, want 65535", source.requests[0].Count)
 	}
@@ -136,7 +169,10 @@ func TestQuoteAndCandleRowsClampToSchema(t *testing.T) {
 		t.Fatalf("quotes = %+v", quotes)
 	}
 
-	rows := candleRows("SBER", 1, []Candle{{Time: time.Unix(100, 0), Volume: -5}})
+	rows := candleRows("SBER", 1, []Candle{
+		{Volume: 1},
+		{Time: time.Unix(100, 0), Volume: -5},
+	})
 	if len(rows) != 1 || rows[0].Volume != 0 {
 		t.Fatalf("candles = %+v", rows)
 	}

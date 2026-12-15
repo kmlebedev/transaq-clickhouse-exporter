@@ -54,10 +54,27 @@ func exportConfigFromEnv() exportConfig {
 	if count, err := strconv.Atoi(os.Getenv("EXPORT_CANDLE_COUNT")); err == nil && count > -2 {
 		cfg.CandleCount = count
 	}
-	if count, err := strconv.Atoi(os.Getenv("EXPORT_DAILY_HISTORY_COUNT")); err == nil && count > 0 && count <= 65535 {
-		cfg.DailyHistoryCnt = count
+	if raw := strings.TrimSpace(os.Getenv("EXPORT_DAILY_HISTORY_COUNT")); raw != "" {
+		count, err := strconv.Atoi(raw)
+		if err == nil && count >= 2 && count <= 65535 {
+			cfg.DailyHistoryCnt = count
+		} else {
+			log.Warnf("EXPORT_DAILY_HISTORY_COUNT=%q is invalid (expected 2..65535), using default %d", raw, defaultDailyHistoryCount)
+		}
 	}
 	return cfg
+}
+
+func historyConcurrencyFromEnv() (int, error) {
+	value := strings.TrimSpace(os.Getenv("TRANSAQ_HISTORY_CONCURRENCY"))
+	if value == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < -1 {
+		return 0, fmt.Errorf("TRANSAQ_HISTORY_CONCURRENCY must be -1 or a non-negative integer, got %q", value)
+	}
+	return n, nil
 }
 
 func envBool(name string) bool {
@@ -226,7 +243,8 @@ func buildExportPlan(catalog Catalog, cfg exportConfig) exportPlan {
 
 	for _, sec := range catalog.Securities {
 		inBoard := slices.Contains(cfg.Boards, sec.Board)
-		if inBoard && (cfg.AllTradesAll || hasCode(cfg.AllTradesCodes, sec.SecCode)) {
+		inTradeUniverse := inBoard && (cfg.AllTradesAll || hasCode(cfg.AllTradesCodes, sec.SecCode))
+		if inTradeUniverse {
 			if _, seen := seenTrades[sec.SecID]; !seen {
 				seenTrades[sec.SecID] = struct{}{}
 				plan.AllTrades = append(plan.AllTrades, sec)
@@ -254,6 +272,9 @@ func buildExportPlan(catalog Catalog, cfg exportConfig) exportPlan {
 			continue
 		}
 		for _, kind := range catalog.CandleKinds {
+			if cfg.DailyHistory && inTradeUniverse && kind.Period == 86400 {
+				continue
+			}
 			if !periodSelected(kind, cfg.PeriodSeconds) {
 				continue
 			}

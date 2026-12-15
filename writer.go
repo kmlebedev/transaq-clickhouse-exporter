@@ -32,13 +32,14 @@ type tradeBatcher struct {
 	latency *latencyTracer
 }
 
-func newTradeBatcher(ctx context.Context, flush time.Duration) *tradeBatcher {
+func newTradeBatcher(ctx context.Context, flush time.Duration, latency *latencyTracer) *tradeBatcher {
 	batcher := &tradeBatcher{
-		ctx:   ctx,
-		stop:  make(chan struct{}),
-		done:  make(chan struct{}),
-		wake:  make(chan struct{}, 1),
-		flush: flush,
+		ctx:     ctx,
+		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
+		wake:    make(chan struct{}, 1),
+		flush:   flush,
+		latency: latency,
 	}
 	go batcher.run()
 	return batcher
@@ -78,8 +79,9 @@ func (b *tradeBatcher) run() {
 			return
 		case <-b.wake:
 			b.flushBatch()
-		case <-ticker.C:
+		case now := <-ticker.C:
 			b.flushPending(b.ctx)
+			b.latency.Flush(now)
 		}
 	}
 }
@@ -165,17 +167,18 @@ type eventDispatcher struct {
 
 func newEventDispatcher(parent context.Context, cfg exportConfig, sub Subscriber, subscribed []Symbol) *eventDispatcher {
 	ctx, cancel := context.WithCancel(parent)
+	var latency *latencyTracer
+	if cfg.LatencyTrace {
+		latency = newLatencyTracer()
+	}
 	dispatcher := &eventDispatcher{
 		ctx:        ctx,
 		cancel:     cancel,
 		cfg:        cfg,
-		trades:     newTradeBatcher(ctx, tradeFlushInterval),
+		trades:     newTradeBatcher(ctx, tradeFlushInterval, latency),
 		quotes:     make(chan QuotesEvent, dispatcherBuffer),
 		quotations: make(chan QuotationEvent, dispatcherBuffer),
 		candles:    make(chan CandlesEvent, dispatcherBuffer),
-	}
-	if cfg.LatencyTrace {
-		dispatcher.trades.latency = newLatencyTracer()
 	}
 	startQueuedWorker(ctx, &dispatcher.wg, "quotes", dispatcher.quotes, func(ctx context.Context, event QuotesEvent) error {
 		return insertQuoteRows(ctx, quoteRowsFromEvent(event))
@@ -260,7 +263,7 @@ func (d *eventDispatcher) Close() {
 	}
 	d.wg.Wait()
 	d.trades.Close()
-	d.trades.latency.Flush(time.Now())
+	d.trades.latency.FlushAll()
 }
 
 func logStatusEvent(event StatusEvent) {
@@ -317,6 +320,9 @@ func candleRowsFromEvent(event CandlesEvent) []candleRow {
 func candleRows(secCode string, period int, items []Candle) []candleRow {
 	rows := make([]candleRow, 0, len(items))
 	for _, candle := range items {
+		if !validCandleTime(candle.Time) {
+			continue
+		}
 		rows = append(rows, candleRow{
 			Time:    candle.Time,
 			SecCode: secCode,

@@ -98,6 +98,54 @@ func TestBuildExportPlanQuotationsAndHistory(t *testing.T) {
 	}
 }
 
+func TestBuildExportPlanDailyHistorySkipsDailyPeriod(t *testing.T) {
+	cfg := baseExportConfig()
+	cfg.SecCodes = []string{"ALL"}
+	cfg.PeriodSeconds = []string{"60", "86400"}
+	cfg.CandleCount = 10
+	cfg.DailyHistory = true
+	cfg.DailyHistoryCnt = 3
+
+	plan := buildExportPlan(testCatalog(), cfg)
+	if got, want := len(plan.History), 5; got != want {
+		t.Fatalf("history = %d, want %d: %+v", got, want, plan.History)
+	}
+	for _, request := range plan.History {
+		if request.Kind.Period == 86400 && request.Security.SecCode != "GAZP" {
+			t.Fatalf("daily period duplicated for universe security: %+v", request)
+		}
+	}
+
+	cfg.AllTradesCodes = nil
+	plan = buildExportPlan(testCatalog(), cfg)
+	if got, want := len(plan.History), 8; got != want {
+		t.Fatalf("history without daily universe = %d, want %d: %+v", got, want, plan.History)
+	}
+}
+
+func TestExcludeDailyHistoryCovered(t *testing.T) {
+	sber := Security{SecID: 1, Board: "TQBR", SecCode: "SBER"}
+	gazp := Security{SecID: 2, Board: "TQBR", SecCode: "GAZP"}
+	plan := exportPlan{
+		AllTrades: []Security{sber},
+		History: []historyRequest{
+			{Security: sber, Kind: CandleKind{ID: 5, Period: 86400}},
+			{Security: sber, Kind: CandleKind{ID: 1, Period: 60}},
+			{Security: gazp, Kind: CandleKind{ID: 5, Period: 86400}},
+		},
+	}
+	got := excludeDailyHistoryCovered(plan)
+	if len(got.History) != 2 {
+		t.Fatalf("history = %+v, want 2 requests", got.History)
+	}
+	if got.History[0].Security.SecCode != "SBER" || got.History[0].Kind.Period != 60 {
+		t.Fatalf("first request = %+v", got.History[0])
+	}
+	if got.History[1].Security.SecCode != "GAZP" || got.History[1].Kind.Period != 86400 {
+		t.Fatalf("second request = %+v", got.History[1])
+	}
+}
+
 func TestBuildExportPlanCandleCountZeroDisablesHistory(t *testing.T) {
 	cfg := baseExportConfig()
 	cfg.SecCodes = []string{"ALL"}
