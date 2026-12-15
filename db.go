@@ -152,7 +152,8 @@ const (
 	) ENGINE = ReplacingMergeTree(ingested_at)
 	PARTITION BY toYYYYMMDD(observed_at)
 	ORDER BY (board, sec_code, observed_at, session_id, seq, side, price)
-	TTL observed_at + INTERVAL 90 DAY`
+	TTL observed_at + INTERVAL 90 DAY
+	SETTINGS non_replicated_deduplication_window = 1000`
 
 	orderbookSnapshotsDDL = `CREATE TABLE IF NOT EXISTS transaq_orderbook_snapshots (
 		schema_version UInt8,
@@ -173,7 +174,8 @@ const (
 	) ENGINE = ReplacingMergeTree(ingested_at)
 	PARTITION BY toYYYYMMDD(observed_at)
 	ORDER BY (board, sec_code, observed_at, session_id, source_seq)
-	TTL observed_at + INTERVAL 400 DAY`
+	TTL observed_at + INTERVAL 400 DAY
+	SETTINGS non_replicated_deduplication_window = 1000`
 )
 
 // Биржевое время Transaq: метки сделок приходят в московском времени без зоны.

@@ -681,3 +681,80 @@ func TestExportPlanOrderbookMissingLogIsBounded(t *testing.T) {
 	}
 	t.Fatalf("bounded orderbook warning not logged; logs=%q", messages)
 }
+
+func TestExportConfigOrderbookAllRequiresResearchBoards(t *testing.T) {
+	cases := []struct {
+		name       string
+		boards     string
+		wantErr    bool
+		wantBoards []string
+	}{
+		{name: "research-order-a", boards: "TQCB,TQOB,TQOY", wantBoards: []string{"TQCB", "TQOB", "TQOY"}},
+		{name: "research-order-b", boards: "TQOY,TQCB,TQOB", wantBoards: []string{"TQOY", "TQCB", "TQOB"}},
+		{name: "research-duplicates", boards: "TQCB,TQOY,TQCB,TQOB", wantBoards: []string{"TQCB", "TQOY", "TQOB"}},
+		{name: "effective-default", boards: "", wantErr: true},
+		{name: "tqbr-only", boards: "TQBR", wantErr: true},
+		{name: "fut-only", boards: "FUT", wantErr: true},
+		{name: "mixed", boards: "TQBR,TQCB,TQOB,TQOY,FUT", wantErr: true},
+		{name: "partial", boards: "TQCB,TQOB", wantErr: true},
+		{name: "extra", boards: "TQCB,TQOB,TQOY,FUT", wantErr: true},
+		{name: "empty-entry", boards: "TQCB,,TQOB,TQOY", wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("EXPORT_SEC_BOARDS", tc.boards)
+			t.Setenv("EXPORT_ORDERBOOK_CODES", "ALL")
+			t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+			t.Setenv("EXPORT_ALL_TRADES", "")
+			t.Setenv("EXPORT_UNIVERSE_FILE", "")
+			t.Setenv("EXPORT_SEC_CODES", "")
+			t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+			cfg, err := loadExportConfig()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("orderbook ALL on boards %q must be rejected", tc.boards)
+				}
+				if !strings.Contains(err.Error(), "EXPORT_SEC_BOARDS") || !strings.Contains(err.Error(), "TQCB,TQOB,TQOY") {
+					t.Fatalf("error = %v, want EXPORT_SEC_BOARDS/TQCB,TQOB,TQOY diagnostic", err)
+				}
+				if cfg.OrderbookAll || len(cfg.OrderbookSymbols) > 0 {
+					t.Fatalf("failed config must not leave partial L2 selection: %+v", cfg)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !cfg.OrderbookAll {
+				t.Fatalf("research triple %q must enable orderbook ALL: %+v", tc.boards, cfg)
+			}
+			if got := strings.Join(cfg.Boards, ","); got != strings.Join(tc.wantBoards, ",") {
+				t.Fatalf("normalized boards = %q, want %q", cfg.Boards, tc.wantBoards)
+			}
+			plan := buildExportPlan(orderbookTestCatalog(), cfg)
+			if got := quoteSymbols(plan); len(got) != 4 {
+				t.Fatalf("research ALL quotes = %+v, want 4 across TQCB/TQOB/TQOY", got)
+			}
+		})
+	}
+
+	t.Run("explicit-small-list-unaffected", func(t *testing.T) {
+		t.Setenv("EXPORT_SEC_BOARDS", "TQBR,TQCB,TQOB,TQOY,FUT")
+		t.Setenv("EXPORT_ORDERBOOK_CODES", "TQCB:TQCB1,TQOB:TQOB1")
+		t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+		t.Setenv("EXPORT_ALL_TRADES", "")
+		t.Setenv("EXPORT_UNIVERSE_FILE", "")
+		t.Setenv("EXPORT_SEC_CODES", "")
+		t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+		cfg, err := loadExportConfig()
+		if err != nil {
+			t.Fatalf("explicit small-list path must stay allowed on mixed boards: %v", err)
+		}
+		if cfg.OrderbookAll {
+			t.Fatalf("explicit list must not set OrderbookAll: %+v", cfg)
+		}
+		if plan := buildExportPlan(orderbookTestCatalog(), cfg); len(quoteSymbols(plan)) != 2 {
+			t.Fatalf("explicit small-list quotes = %+v", quoteSymbols(plan))
+		}
+	})
+}

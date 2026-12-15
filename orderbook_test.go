@@ -329,6 +329,7 @@ func TestOrderbookDDLAndSettings(t *testing.T) {
 		{orderbookEventsDDL, "PARTITION BY toYYYYMMDD(observed_at)"},
 		{orderbookEventsDDL, "ORDER BY (board, sec_code, observed_at, session_id, seq, side, price)"},
 		{orderbookEventsDDL, "TTL observed_at + INTERVAL 90 DAY"},
+		{orderbookEventsDDL, "SETTINGS non_replicated_deduplication_window = 1000"},
 		{orderbookSnapshotsDDL, "CREATE TABLE IF NOT EXISTS transaq_orderbook_snapshots"},
 		{orderbookSnapshotsDDL, "source_seq UInt64"},
 		{orderbookSnapshotsDDL, "bid_px Array(Float64)"},
@@ -340,6 +341,7 @@ func TestOrderbookDDLAndSettings(t *testing.T) {
 		{orderbookSnapshotsDDL, "CODEC(ZSTD(3))"},
 		{orderbookSnapshotsDDL, "ORDER BY (board, sec_code, observed_at, session_id, source_seq)"},
 		{orderbookSnapshotsDDL, "TTL observed_at + INTERVAL 400 DAY"},
+		{orderbookSnapshotsDDL, "SETTINGS non_replicated_deduplication_window = 1000"},
 	} {
 		if !strings.Contains(want.ddl, want.substr) {
 			t.Fatalf("DDL missing %q:\n%s", want.substr, want.ddl)
@@ -1832,5 +1834,167 @@ func TestOrderbookCleanStatusWithoutBooksDoesNotCountStorm(t *testing.T) {
 	}, true)
 	if !errors.Is(second, errOrderbookResnapshotStorm) {
 		t.Fatalf("second real invalidation fatal = %v, want resnapshot storm", second)
+	}
+}
+
+func TestOrderbookDuplicateAndLateSeqRejectedRawAndGap(t *testing.T) {
+	cases := []struct {
+		name     string
+		seq      uint64
+		wantGot  string
+		bidQty   int64
+		askPrice float64
+	}{
+		{name: "duplicate", seq: 1, wantGot: "got=1", bidQty: 100, askPrice: 102},
+		{name: "late", seq: 0, wantGot: "got=0", bidQty: 77, askPrice: 103},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newObFakeConn()
+			useObFakeConn(t, fake)
+			writer := newOrderbookWriter(obOptions(time.Hour))
+			if err := writer.Push(obEvent(obSession1, 1, "TQCB", "BOND1",
+				obBid(99, 5, ""), obAsk(101, 5, ""))); err != nil {
+				t.Fatal(err)
+			}
+			// Duplicate/late frame: seq < expected (2); must never be applied
+			// as a delta/snapshot and must escalate to a supervised reconnect.
+			if err := writer.Push(obEvent(obSession1, tc.seq, "TQCB", "BOND1",
+				obBid(98, tc.bidQty, "MMBR"), obAsk(tc.askPrice, 3, ""))); err != nil {
+				t.Fatal(err)
+			}
+			fatal := waitObWriterFatal(t, writer)
+			if !errors.Is(fatal, errOrderbookResnapshotRequired) {
+				t.Fatalf("fatal = %v, want resnapshot required", fatal)
+			}
+			if err := writer.Push(obEvent(obSession1, 4, "TQCB", "BOND1", obBid(99.5, 7, ""))); err == nil {
+				t.Fatal("writer must reject frames after duplicate/late seq escalation")
+			}
+			if err := writer.Close(); err == nil || !errors.Is(err, errOrderbookResnapshotRequired) {
+				t.Fatalf("Close error = %v, want resnapshot required", err)
+			}
+
+			rows := fake.rowsFor(ChOrderbookEventsInsertQuery)
+			gapFound := false
+			rejected := 0
+			for _, row := range rows {
+				if row[4] != obSession1 || row[6] != "TQCB" || row[7] != "BOND1" {
+					continue
+				}
+				if row[9] == "gap" {
+					reason := fmt.Sprint(row[15])
+					if row[5].(uint64) != 2 || !strings.Contains(reason, "seq_gap") ||
+						!strings.Contains(reason, "expected=2") || !strings.Contains(reason, tc.wantGot) {
+						t.Fatalf("seq gap row = %#v, want seq=2 seq_gap expected=2 %s", row, tc.wantGot)
+					}
+					gapFound = true
+					continue
+				}
+				if row[5].(uint64) == tc.seq && row[9] == "delta" && row[15] == "discarded_seq_gap" {
+					rejected++
+					if row[10] == "bid" && row[11].(float64) == 98 && row[12].(int64) == tc.bidQty {
+						continue
+					}
+					if row[10] == "ask" && row[11].(float64) == tc.askPrice && row[12].(int64) == 3 {
+						continue
+					}
+				}
+			}
+			if !gapFound {
+				t.Fatalf("duplicate/late seq gap row missing: %#v", rows)
+			}
+			if rejected != 2 {
+				t.Fatalf("rejected raw rows for seq %d = %d, want 2 preserved levels: %#v", tc.seq, rejected, rows)
+			}
+			snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
+			if len(snaps) != 1 || snaps[0][8].(uint64) != 1 || snaps[0][13] != "ok" {
+				t.Fatalf("snapshots = %#v, want only initial snapshot (rejected frame must not apply)", snaps)
+			}
+		})
+	}
+}
+
+func TestOrderbookSupervisedReconnectAfterDuplicateOrLateSeq(t *testing.T) {
+	cases := []struct {
+		name string
+		seq  uint64
+		got  string
+	}{
+		{name: "duplicate", seq: 1, got: "got=1"},
+		{name: "late", seq: 0, got: "got=0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := newObFakeConn()
+			useObFakeConn(t, fake)
+			t.Setenv(EnvOrderbookBatchSize, "1000")
+			t.Setenv(EnvOrderbookFlushMS, "60000")
+			t.Setenv(EnvOrderbookSnapshotMS, "60000")
+			t.Setenv(EnvOrderbookInvalidThreshold, "10")
+			t.Setenv(EnvOrderbookInvalidWindowMS, "60000")
+
+			session1 := &obReconnectSession{
+				catalog: obReconnectCatalog(),
+				wait:    true,
+				events: []Event{
+					obEvent(obSession1, 1, "TQCB", "BOND1",
+						obBid(99, 1, ""), obBid(98, 2, ""),
+						obAsk(101, 1, ""), obAsk(102, 2, "")),
+					obEvent(obSession1, tc.seq, "TQCB", "BOND1",
+						obBid(98.5, 50, "MMBR"), obAsk(102.5, 60, "")),
+				},
+			}
+			session2 := &obReconnectSession{
+				catalog: obReconnectCatalog(),
+				events: []Event{
+					obEvent(obSession2, 1, "TQCB", "BOND1",
+						obBid(99.5, 7, ""), obAsk(100.5, 9, "")),
+				},
+			}
+			provider := &fakeProvider{factory: func(attempt int) (Session, error) {
+				if attempt == 1 {
+					return session1, nil
+				}
+				return session2, nil
+			}}
+			cfg := exportConfig{OrderbookSymbols: []Symbol{{Board: "TQCB", SecCode: "BOND1"}}}
+			err := runExporter(context.Background(), provider, cfg, reconnectConfig{
+				RetryMin: time.Millisecond, RetryMax: 2 * time.Millisecond, SessionStableAfter: time.Hour,
+			})
+			if err != nil {
+				t.Fatalf("supervised reconnect after duplicate/late seq failed: %v", err)
+			}
+			if provider.opens != 2 {
+				t.Fatalf("provider opens = %d, want 2", provider.opens)
+			}
+			for i, session := range []*obReconnectSession{session1, session2} {
+				subs := session.subscriptions()
+				if len(subs) != 1 || len(subs[0].Quotes) != 1 {
+					t.Fatalf("session %d subscriptions = %+v", i+1, subs)
+				}
+			}
+			gapFound, rejectedFound := false, false
+			for _, row := range fake.rowsFor(ChOrderbookEventsInsertQuery) {
+				if row[4] == obSession1 && row[9] == "gap" && row[5].(uint64) == 2 {
+					reason := fmt.Sprint(row[15])
+					if strings.Contains(reason, "seq_gap") && strings.Contains(reason, "expected=2") && strings.Contains(reason, tc.got) {
+						gapFound = true
+					}
+				}
+				if row[4] == obSession1 && row[5].(uint64) == tc.seq && row[9] == "delta" && row[15] == "discarded_seq_gap" {
+					rejectedFound = true
+				}
+				if row[4] == obSession2 && row[9] != "snapshot" {
+					t.Fatalf("new supervised session frame = %#v, want snapshot", row)
+				}
+			}
+			if !gapFound || !rejectedFound {
+				t.Fatalf("gap=%v rejected=%v rows=%#v", gapFound, rejectedFound, fake.rowsFor(ChOrderbookEventsInsertQuery))
+			}
+			snaps := fake.rowsFor(ChOrderbookSnapshotsInsertQuery)
+			if len(snaps) != 2 || snaps[0][4] != obSession1 || snaps[1][4] != obSession2 || snaps[1][13] != "ok" {
+				t.Fatalf("snapshots = %#v, want initial + new supervised snapshot", snaps)
+			}
+		})
 	}
 }

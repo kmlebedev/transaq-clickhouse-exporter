@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -198,9 +199,22 @@ func runExporterSessionWithBreaker(ctx context.Context, session Session, cfg exp
 		hasCatalog = true
 		catalogSize = len(catalog.Securities)
 		index = newCatalogIndex(catalog)
+		var allBoards []string
+		if cfg.OrderbookAll {
+			boards, err := validateOrderbookAllBoards(cfg.Boards)
+			if err != nil {
+				return err
+			}
+			allBoards = boards
+			cfg.Boards = boards
+		}
 		plan = buildExportPlan(catalog, cfg)
 		if err := validateOrderbookPlan(cfg, plan, catalogSize); err != nil {
 			return err
+		}
+		if cfg.OrderbookAll {
+			log.Infof("TRANSAQ orderbook ALL resolved: boards=%s (%d) symbols=%d catalog=%d",
+				strings.Join(allBoards, ","), len(allBoards), len(plan.Quotes), catalogSize)
 		}
 		if err := insertSecurities(ctx, plan.Securities); err != nil {
 			return fmt.Errorf("insert securities: %w", err)

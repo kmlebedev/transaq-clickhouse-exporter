@@ -123,6 +123,15 @@ func loadExportConfig() (exportConfig, error) {
 		cfg.OrderbookSymbols = symbols
 		cfg.OrderbookFile = path
 	}
+	if cfg.OrderbookAll {
+		boards, err := validateOrderbookAllBoards(cfg.Boards)
+		if err != nil {
+			cfg.OrderbookAll = false
+			cfg.OrderbookSymbols = nil
+			return cfg, err
+		}
+		cfg.Boards = boards
+	}
 	path := strings.TrimSpace(os.Getenv("EXPORT_UNIVERSE_FILE"))
 	if path == "" {
 		return cfg, nil
@@ -231,6 +240,30 @@ func readOrderbookUniverseFile(path string) (bool, []Symbol, error) {
 		return false, nil, fmt.Errorf("orderbook universe file %s has no symbols", path)
 	}
 	return false, symbols, nil
+}
+
+// validateOrderbookAllBoards gates the full L2 pool: orderbook ALL is allowed
+// only on the exact bond research board set TQCB/TQOB/TQOY. Board order does
+// not matter; duplicates are de-duplicated and empty entries are rejected like
+// parseOrderbookCodes. Explicit small-list orderbook configs are not gated.
+func validateOrderbookAllBoards(boards []string) ([]string, error) {
+	seen := make(map[string]bool, len(boards))
+	normalized := make([]string, 0, len(boards))
+	for _, raw := range boards {
+		board := strings.TrimSpace(raw)
+		if board == "" {
+			return nil, fmt.Errorf("EXPORT_SEC_BOARDS: empty entry (orderbook ALL requires exactly TQCB,TQOB,TQOY)")
+		}
+		if seen[board] {
+			continue
+		}
+		seen[board] = true
+		normalized = append(normalized, board)
+	}
+	if len(seen) != 3 || !seen["TQCB"] || !seen["TQOB"] || !seen["TQOY"] {
+		return nil, fmt.Errorf("orderbook ALL (EXPORT_ORDERBOOK_CODES=ALL/EXPORT_ORDERBOOK_UNIVERSE_FILE=ALL) requires EXPORT_SEC_BOARDS exactly TQCB,TQOB,TQOY; got %q", strings.Join(boards, ","))
+	}
+	return normalized, nil
 }
 
 func readTradeUniverseFile(path string) (map[string]struct{}, error) {

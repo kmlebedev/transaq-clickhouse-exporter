@@ -165,7 +165,8 @@ stale_7d=719 stale_30d=384 no_trades=690 gave_up=0 elapsed=22m12s`, ошибок
 L2-стакан в шаблоне выключен: `EXPORT_ORDERBOOK_CODES` пуст. Для включения
 задайте `EXPORT_ORDERBOOK_CODES=ALL` (все активные бумаги досок из
 `EXPORT_SEC_BOARDS`; для исследования облигаций `EXPORT_SEC_BOARDS` должен быть
-ровно `TQCB,TQOB,TQOY`) или список `BOARD:SECCODE` через запятую, либо
+ровно set `TQCB,TQOB,TQOY`, порядок не важен, дубли дедуплицируются, пустые
+записи отвергаются) или список `BOARD:SECCODE` через запятую, либо
 board-aware `EXPORT_ORDERBOOK_UNIVERSE_FILE` (по строке `BOARD:SECCODE`);
 одновременно два источника задавать нельзя — это ошибка конфигурации. Пустое
 значение — стакан выключен. Подписка `<quotes>` идёт через `native.Subscription`
@@ -173,6 +174,24 @@ board-aware `EXPORT_ORDERBOOK_UNIVERSE_FILE` (по строке `BOARD:SECCODE`)
 полный `ALL`. Ошибка первого чтения конфигурации останавливает запуск до
 подписки; после успешной загрузки ошибка перечитывания на реконнекте сохраняет
 последний успешный конфиг.
+
+Процедура включения полного пула L2 (до `ALL`):
+
+1. **Малый явный список и замер.** При `EXPORT_SEC_BOARDS=TQCB,TQOB,TQOY`
+   задайте явный список `BOARD:SECCODE` (например,
+   `EXPORT_ORDERBOOK_CODES=TQCB:SU26238RMFS9,TQOB:SU26238RMFS9`) или
+   board-aware `EXPORT_ORDERBOOK_UNIVERSE_FILE`. Замерьте лимит подписок
+   брокерского подключения, долю успешных подписок, callbacks/s, память
+   in-memory книг, ClickHouse rows/s и bytes/day, gap/reconnect (спека §4.4/§10).
+2. **Полный пул.** Только после успешного замера переключите
+   `EXPORT_ORDERBOOK_CODES=ALL` (или `ALL` в board-aware файле). `ALL` не
+   принимается, если effective `EXPORT_SEC_BOARDS` не ровно set
+   `TQCB,TQOB,TQOY`: запуск падает до открытия сессии и любого Subscribe, а
+   перед подпиской в журнал пишется
+   `TRANSAQ orderbook ALL resolved: boards=... (N) symbols=... catalog=...`.
+   Ошибка любого батча логируется с лентой, номером батча и лимитом и
+   завершает сессию, не выдавая частичную подписку за полную. Откат — прежний
+   конфиг с пустым `EXPORT_ORDERBOOK_CODES` и рестарт.
 
 ## Диагностика
 

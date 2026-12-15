@@ -9,6 +9,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 type fakeSession struct {
@@ -519,5 +521,81 @@ func TestRunExporterSessionFailsOrderbookZeroMatches(t *testing.T) {
 				t.Fatalf("subscribe calls = %d, want 0 after orderbook mismatch", session.subscribedN)
 			}
 		})
+	}
+}
+
+func TestRunExporterSessionOrderbookAllGateBeforeSubscribe(t *testing.T) {
+	previousConnect := connect
+	connect = &recordingConn{}
+	defer func() { connect = previousConnect }()
+
+	// Invalid boards are rejected before any Subscribe (direct config path).
+	invalid := exportConfig{Boards: []string{"TQBR", "TQCB", "TQOB", "TQOY", "FUT"}, OrderbookAll: true}
+	session := &catalogSession{catalog: orderbookTestCatalog(), subscribed: make(chan Subscription, 1)}
+	err := runExporterSession(context.Background(), session, invalid)
+	if err == nil || !strings.Contains(err.Error(), "EXPORT_SEC_BOARDS") || !strings.Contains(err.Error(), "TQCB,TQOB,TQOY") {
+		t.Fatalf("error = %v, want EXPORT_SEC_BOARDS gate before subscribe", err)
+	}
+	if session.subscribedN != 0 {
+		t.Fatalf("subscribe calls = %d, want 0 after rejected orderbook ALL boards", session.subscribedN)
+	}
+
+	// Research triple in any order is accepted and logs resolved boards/count
+	// before subscription.
+	hook := logtest.NewGlobal()
+	defer hook.Reset()
+	valid := exportConfig{Boards: []string{"TQOY", "TQCB", "TQOB"}, OrderbookAll: true}
+	session = &catalogSession{catalog: orderbookTestCatalog(), subscribed: make(chan Subscription, 1)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- runExporterSession(ctx, session, valid) }()
+	select {
+	case sub := <-session.subscribed:
+		if len(sub.Quotes) != 4 {
+			cancel()
+			t.Fatalf("subscription quotes = %+v, want 4 research-triple quotes", sub.Quotes)
+		}
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("orderbook ALL subscription was not sent")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	var messages []string
+	for _, entry := range hook.AllEntries() {
+		messages = append(messages, entry.Message)
+		if strings.Contains(entry.Message, "TRANSAQ orderbook ALL resolved") {
+			for _, want := range []string{"boards=TQOY,TQCB,TQOB (3)", "symbols=4", "catalog=9"} {
+				if !strings.Contains(entry.Message, want) {
+					t.Fatalf("resolved orderbook log = %q, want %q; logs=%q", entry.Message, want, messages)
+				}
+			}
+			return
+		}
+	}
+	t.Fatalf("resolved boards/count log not emitted; logs=%q", messages)
+}
+
+func TestRunExporterOrderbookAllBadBoardsStopsBeforeOpen(t *testing.T) {
+	t.Setenv("EXPORT_SEC_BOARDS", "TQBR,TQCB,FUT")
+	t.Setenv("EXPORT_ORDERBOOK_CODES", "ALL")
+	t.Setenv("EXPORT_ORDERBOOK_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_ALL_TRADES", "")
+	t.Setenv("EXPORT_UNIVERSE_FILE", "")
+	t.Setenv("EXPORT_SEC_CODES", "")
+	t.Setenv("EXPORT_SEC_INFO_NAMES", "")
+
+	provider := &fakeProvider{factory: func(int) (Session, error) {
+		return &fakeSession{run: func(context.Context, func(Event) error) error { return nil }}, nil
+	}}
+	loader := newConfigLoader(loadExportConfig)
+	err := runExporterWithConfigLoader(context.Background(), provider, loader.Load, defaultReconnectConfig())
+	if err == nil || !strings.Contains(err.Error(), "EXPORT_SEC_BOARDS") {
+		t.Fatalf("startup error = %v, want orderbook ALL board gate", err)
+	}
+	if provider.opens != 0 {
+		t.Fatalf("provider opened %d times despite rejected orderbook ALL boards", provider.opens)
 	}
 }
