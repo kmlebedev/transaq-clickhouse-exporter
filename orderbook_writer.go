@@ -243,18 +243,19 @@ type orderbookBook struct {
 }
 
 type orderbookWriter struct {
-	opts      orderbookWriterOptions
-	baseCtx   context.Context
-	cancel    context.CancelFunc
-	mu        sync.Mutex
-	queue     []orderbookQueueItem
-	wake      chan struct{}
-	stop      chan struct{}
-	done      chan struct{}
-	closeOnce sync.Once
-	stopped   bool
-	err       error
-	fatal     bool
+	opts          orderbookWriterOptions
+	baseCtx       context.Context
+	cancel        context.CancelFunc
+	mu            sync.Mutex
+	queue         []orderbookQueueItem
+	nextQueueWarn int
+	wake          chan struct{}
+	stop          chan struct{}
+	done          chan struct{}
+	closeOnce     sync.Once
+	stopped       bool
+	err           error
+	fatal         bool
 
 	seenQuotes   bool
 	books        map[bookKey]*orderbookBook
@@ -290,14 +291,15 @@ func newOrderbookWriter(opts orderbookWriterOptions) *orderbookWriter {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	writer := &orderbookWriter{
-		opts:    opts,
-		baseCtx: ctx,
-		cancel:  cancel,
-		wake:    make(chan struct{}, 1),
-		stop:    make(chan struct{}),
-		done:    make(chan struct{}),
-		books:   make(map[bookKey]*orderbookBook),
-		lastSeq: make(map[string]uint64),
+		opts:          opts,
+		baseCtx:       ctx,
+		cancel:        cancel,
+		nextQueueWarn: eventQueueWarningSize,
+		wake:          make(chan struct{}, 1),
+		stop:          make(chan struct{}),
+		done:          make(chan struct{}),
+		books:         make(map[bookKey]*orderbookBook),
+		lastSeq:       make(map[string]uint64),
 	}
 	go writer.run()
 	return writer
@@ -339,6 +341,10 @@ func (w *orderbookWriter) Push(event Event) error {
 		return errOrderbookWriterClosed
 	}
 	w.queue = append(w.queue, item)
+	if len(w.queue) >= w.nextQueueWarn {
+		log.Warnf("TRANSAQ orderbook queue reached %d events", len(w.queue))
+		w.nextQueueWarn *= 2
+	}
 	w.mu.Unlock()
 	select {
 	case w.wake <- struct{}{}:

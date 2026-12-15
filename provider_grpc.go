@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -611,19 +612,6 @@ func (s *grpcSession) Subscribe(ctx context.Context, sub Subscription) error {
 	if len(allTrades) == 0 && len(quotations) == 0 && len(quotes) == 0 {
 		return nil
 	}
-	if len(allTrades) <= nativeSubscribeBatch && len(quotations) <= nativeSubscribeBatch && len(quotes) <= nativeSubscribeBatch {
-		_, err := s.sendCommand(ctx, commands.Command{
-			Id:         "subscribe",
-			AllTrades:  commands.SubAllTrades{Items: allTrades},
-			Quotations: quotations,
-			Quotes:     quotes,
-		})
-		if err != nil {
-			return fmt.Errorf("subscribe: %w", err)
-		}
-		log.Infof("Subscribe trades %d, quotations %d, quotes %d", len(allTrades), len(quotations), len(quotes))
-		return nil
-	}
 	if err := s.sendSubscribeBatches(ctx, allTrades, quotations, quotes); err != nil {
 		return err
 	}
@@ -646,52 +634,52 @@ func chunkItems[T any](items []T, size int) [][]T {
 	return chunks
 }
 
+func subscribeAllTradesXML(ids []int) string {
+	var b strings.Builder
+	b.WriteString(`<command id="subscribe"><alltrades>`)
+	for _, id := range ids {
+		fmt.Fprintf(&b, "<secid>%d</secid>", id)
+	}
+	b.WriteString(`</alltrades></command>`)
+	return b.String()
+}
+
 func (s *grpcSession) sendSubscribeBatches(ctx context.Context, allTrades []int, quotations, quotes []commands.SubSecurity) error {
-	type subscribeBatch struct {
-		feed    string
-		index   int
-		total   int
-		size    int
-		symbols int
-		command commands.Command
-	}
-	var batches []subscribeBatch
 	if chunks := chunkItems(allTrades, nativeSubscribeBatch); len(chunks) > 0 {
+		if len(chunks) > 1 {
+			log.Infof("TRANSAQ subscribe alltrades: %d symbols in %d batches (batch limit %d)", len(allTrades), len(chunks), nativeSubscribeBatch)
+		}
 		for i, chunk := range chunks {
-			batches = append(batches, subscribeBatch{
-				feed: "alltrades", index: i + 1, total: len(chunks), size: len(chunk), symbols: len(allTrades),
-				command: commands.Command{Id: "subscribe", AllTrades: commands.SubAllTrades{Items: chunk}},
-			})
+			if _, err := s.sendMessage(ctx, subscribeAllTradesXML(chunk)); err != nil {
+				log.Errorf("TRANSAQ subscribe alltrades batch %d/%d failed (%d symbols, limit %d): %v",
+					i+1, len(chunks), len(chunk), nativeSubscribeBatch, err)
+				return fmt.Errorf("subscribe alltrades batch %d/%d (%d of %d symbols, limit %d): %w",
+					i+1, len(chunks), len(chunk), len(allTrades), nativeSubscribeBatch, err)
+			}
 		}
 	}
-	if chunks := chunkItems(quotations, nativeSubscribeBatch); len(chunks) > 0 {
-		for i, chunk := range chunks {
-			batches = append(batches, subscribeBatch{
-				feed: "quotations", index: i + 1, total: len(chunks), size: len(chunk), symbols: len(quotations),
-				command: commands.Command{Id: "subscribe", Quotations: chunk},
-			})
+	sendSingle := func(feed string, items []commands.SubSecurity) error {
+		if len(items) == 0 {
+			return nil
 		}
+		if len(items) > 1 {
+			log.Infof("TRANSAQ subscribe %s: %d symbols (legacy XML: one command per symbol)", feed, len(items))
+		}
+		for i, item := range items {
+			message := fmt.Sprintf(`<command id="subscribe"><%s><secid>%d</secid></%s></command>`, feed, item.SecId, feed)
+			if _, err := s.sendMessage(ctx, message); err != nil {
+				log.Errorf("TRANSAQ subscribe %s symbol %d/%d failed (secid %d, legacy XML one command per symbol): %v",
+					feed, i+1, len(items), item.SecId, err)
+				return fmt.Errorf("subscribe %s symbol %d/%d (secid %d): %w",
+					feed, i+1, len(items), item.SecId, err)
+			}
+		}
+		return nil
 	}
-	if chunks := chunkItems(quotes, nativeSubscribeBatch); len(chunks) > 0 {
-		for i, chunk := range chunks {
-			batches = append(batches, subscribeBatch{
-				feed: "quotes", index: i + 1, total: len(chunks), size: len(chunk), symbols: len(quotes),
-				command: commands.Command{Id: "subscribe", Quotes: chunk},
-			})
-		}
+	if err := sendSingle("quotations", quotations); err != nil {
+		return err
 	}
-	for _, batch := range batches {
-		if batch.total > 1 && batch.index == 1 {
-			log.Infof("TRANSAQ subscribe %s: %d symbols in %d batches (batch limit %d)", batch.feed, batch.symbols, batch.total, nativeSubscribeBatch)
-		}
-		if _, err := s.sendCommand(ctx, batch.command); err != nil {
-			log.Errorf("TRANSAQ subscribe %s batch %d/%d failed (%d symbols, limit %d): %v",
-				batch.feed, batch.index, batch.total, batch.size, nativeSubscribeBatch, err)
-			return fmt.Errorf("subscribe %s batch %d/%d (%d of %d symbols, limit %d): %w",
-				batch.feed, batch.index, batch.total, batch.size, batch.symbols, nativeSubscribeBatch, err)
-		}
-	}
-	return nil
+	return sendSingle("quotes", quotes)
 }
 
 func (s *grpcSession) SecuritiesInfo(ctx context.Context, symbols []Symbol) ([]SecInfo, int, error) {

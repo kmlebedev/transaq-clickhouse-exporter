@@ -248,7 +248,7 @@ func (d *eventDispatcher) Handle(event Event) error {
 		d.trades.Write(event)
 	case QuotesEvent:
 		d.sendQuotes(event)
-		if d.orderbook != nil {
+		if d.orderbook != nil && orderbookEnabled(d.cfg) {
 			if err := d.orderbook.Push(event); err != nil {
 				return err
 			}
@@ -269,7 +269,7 @@ func (d *eventDispatcher) Handle(event Event) error {
 		log.Debugf("secInfoUpd %s", event.Symbol)
 	case StatusEvent:
 		logStatusEvent(event)
-		if d.orderbook != nil {
+		if d.orderbook != nil && orderbookEnabled(d.cfg) {
 			if err := d.orderbook.Push(event); err != nil {
 				return err
 			}

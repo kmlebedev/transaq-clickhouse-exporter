@@ -359,9 +359,11 @@ func runExporterSessionWithBreaker(ctx context.Context, session Session, cfg exp
 	stopCatalogLog := startCatalogLogger(ctx, catalogSource, hasCatalog, subscribedIDs, cfg)
 	defer stopCatalogLog()
 	runErr := session.Run(runCtx, dispatcher.Handle)
-	cancelRun()
+	// Stop history producers and let them deliver their last candles while the
+	// dispatcher is still alive; only then cancel/close the dispatcher.
 	cancelHistory()
 	historyWG.Wait()
+	cancelRun()
 	if obErr := dispatcher.OrderbookErr(); obErr != nil && ctx.Err() == nil {
 		if runErr == nil || errors.Is(runErr, context.Canceled) {
 			runErr = obErr

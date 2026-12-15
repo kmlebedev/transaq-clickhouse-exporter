@@ -370,7 +370,9 @@ func newCatalogIndex(c Catalog) catalogIndex {
 	}
 	for _, sec := range c.Securities {
 		index.byID[sec.SecID] = sec
-		index.bySymbol[sec.Symbol()] = sec
+		if _, exists := index.bySymbol[sec.Symbol()]; !exists {
+			index.bySymbol[sec.Symbol()] = sec
+		}
 	}
 	return index
 }

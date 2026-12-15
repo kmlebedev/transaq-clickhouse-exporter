@@ -193,10 +193,17 @@ func TestGRPCSessionSubscribeSendsSymbols(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	command := rpc.lastCommand()
-	if !strings.Contains(command, `id="subscribe"`) || !strings.Contains(command, "<alltrades>") ||
-		!strings.Contains(command, "<secid>1</secid>") {
-		t.Fatalf("subscribe command = %q", command)
+	commands := grpcCommands(rpc)
+	if len(commands) != 2 {
+		t.Fatalf("subscribe commands = %d, want 2 (alltrades + quotations): %q", len(commands), commands)
+	}
+	if !strings.Contains(commands[0], `id="subscribe"`) || !strings.Contains(commands[0], "<alltrades>") ||
+		!strings.Contains(commands[0], "<secid>1</secid>") {
+		t.Fatalf("alltrades subscribe command = %q", commands[0])
+	}
+	if !strings.Contains(commands[1], `id="subscribe"`) || !strings.Contains(commands[1], "<quotations>") ||
+		!strings.Contains(commands[1], "<secid>1</secid>") || strings.Contains(commands[1], "<alltrades>") {
+		t.Fatalf("quotations subscribe command = %q", commands[1])
 	}
 }
 
@@ -532,11 +539,61 @@ func grpcCommands(rpc *fakeConnectServiceClient) []string {
 	return append([]string(nil), rpc.commands...)
 }
 
-func TestGRPCSessionSubscribeQuotesBatches(t *testing.T) {
+func TestGRPCSessionSubscribeQuotesOneCommandPerSymbol(t *testing.T) {
+	rpc := newFakeConnectServiceClient()
+	session := newGRPCSession(newTestTCClient(rpc))
+	symbols := addGRPCSecurities(session, 3)
+	if err := session.Subscribe(context.Background(), Subscription{Quotes: symbols}); err != nil {
+		t.Fatal(err)
+	}
+	commands := grpcCommands(rpc)
+	if len(commands) != 3 {
+		t.Fatalf("commands = %d, want one legacy XML command per symbol: %q", len(commands), commands)
+	}
+	for i, command := range commands {
+		if strings.Contains(command, "<alltrades>") {
+			t.Fatalf("command %d = %q, must not carry an empty <alltrades> block", i, command)
+		}
+		if strings.Count(command, "<quotes>") != 1 || strings.Count(command, "<secid>") != 1 {
+			t.Fatalf("command %d = %q, want one <quotes> block with one <secid>", i, command)
+		}
+		want := fmt.Sprintf("<secid>%d</secid>", i+1)
+		if !strings.Contains(command, want) {
+			t.Fatalf("command %d = %q, want %q", i, command, want)
+		}
+	}
+}
+
+func TestGRPCSessionSubscribeQuotationsOneCommandPerSymbol(t *testing.T) {
+	rpc := newFakeConnectServiceClient()
+	session := newGRPCSession(newTestTCClient(rpc))
+	symbols := addGRPCSecurities(session, 2)
+	if err := session.Subscribe(context.Background(), Subscription{Quotations: symbols}); err != nil {
+		t.Fatal(err)
+	}
+	commands := grpcCommands(rpc)
+	if len(commands) != 2 {
+		t.Fatalf("commands = %d, want one legacy XML command per symbol: %q", len(commands), commands)
+	}
+	for i, command := range commands {
+		if strings.Contains(command, "<alltrades>") {
+			t.Fatalf("command %d = %q, must not carry an empty <alltrades> block", i, command)
+		}
+		if strings.Count(command, "<quotations>") != 1 || strings.Count(command, "<secid>") != 1 {
+			t.Fatalf("command %d = %q, want one <quotations> block with one <secid>", i, command)
+		}
+		want := fmt.Sprintf("<secid>%d</secid>", i+1)
+		if !strings.Contains(command, want) {
+			t.Fatalf("command %d = %q, want %q", i, command, want)
+		}
+	}
+}
+
+func TestGRPCSessionSubscribeAllTradesBatches(t *testing.T) {
 	rpc := newFakeConnectServiceClient()
 	session := newGRPCSession(newTestTCClient(rpc))
 	symbols := addGRPCSecurities(session, 1001)
-	if err := session.Subscribe(context.Background(), Subscription{Quotes: symbols}); err != nil {
+	if err := session.Subscribe(context.Background(), Subscription{AllTrades: symbols}); err != nil {
 		t.Fatal(err)
 	}
 	commands := grpcCommands(rpc)
@@ -545,8 +602,8 @@ func TestGRPCSessionSubscribeQuotesBatches(t *testing.T) {
 	}
 	wantSizes := []int{500, 500, 1}
 	for i, command := range commands {
-		if !strings.Contains(command, "<quotes>") {
-			t.Fatalf("command %d = %q, want <quotes>", i, command)
+		if !strings.Contains(command, "<alltrades>") {
+			t.Fatalf("command %d = %q, want <alltrades>", i, command)
 		}
 		if got := strings.Count(command, "<secid>"); got != wantSizes[i] {
 			t.Fatalf("command %d secids = %d, want %d: %q", i, got, wantSizes[i], command)
@@ -554,55 +611,33 @@ func TestGRPCSessionSubscribeQuotesBatches(t *testing.T) {
 	}
 }
 
-func TestGRPCSessionSubscribeQuotationsBatches(t *testing.T) {
-	rpc := newFakeConnectServiceClient()
-	session := newGRPCSession(newTestTCClient(rpc))
-	symbols := addGRPCSecurities(session, 501)
-	if err := session.Subscribe(context.Background(), Subscription{Quotations: symbols}); err != nil {
-		t.Fatal(err)
-	}
-	commands := grpcCommands(rpc)
-	if len(commands) != 2 {
-		t.Fatalf("commands = %d, want 2 batches: %q", len(commands), commands)
-	}
-	wantSizes := []int{500, 1}
-	for i, command := range commands {
-		if !strings.Contains(command, "<quotations>") {
-			t.Fatalf("command %d = %q, want <quotations>", i, command)
-		}
-		if got := strings.Count(command, "<secid>"); got != wantSizes[i] {
-			t.Fatalf("command %d secids = %d, want %d: %q", i, got, wantSizes[i], command)
-		}
-	}
-}
-
-func TestGRPCSessionSubscribeQuoteBatchFailureLogsLimit(t *testing.T) {
+func TestGRPCSessionSubscribeQuoteFailureStopsAndLogs(t *testing.T) {
 	hook := logtest.NewGlobal()
 	defer hook.Reset()
 	rpc := newFakeConnectServiceClient()
-	rpc.failContains = "<secid>501</secid>"
+	rpc.failContains = "<secid>2</secid>"
 	session := newGRPCSession(newTestTCClient(rpc))
-	symbols := addGRPCSecurities(session, 1001)
+	symbols := addGRPCSecurities(session, 3)
 	err := session.Subscribe(context.Background(), Subscription{Quotes: symbols})
 	if err == nil {
-		t.Fatal("want error for failed quotes batch")
+		t.Fatal("want error for failed quotes command")
 	}
-	for _, want := range []string{"quotes", "batch 2/3", "limit 500"} {
+	for _, want := range []string{"quotes", "symbol 2/3", "secid 2"} {
 		if !strings.Contains(err.Error(), want) {
 			t.Fatalf("error = %v, want %q", err, want)
 		}
 	}
 	if commands := grpcCommands(rpc); len(commands) != 2 {
-		t.Fatalf("commands = %d, want stop after failed batch 2", len(commands))
+		t.Fatalf("commands = %d, want stop after failed symbol 2", len(commands))
 	}
 	found := false
 	for _, entry := range hook.AllEntries() {
-		if strings.Contains(entry.Message, "batch 2/3") && strings.Contains(entry.Message, "limit 500") {
+		if strings.Contains(entry.Message, "symbol 2/3") && strings.Contains(entry.Message, "one command per symbol") {
 			found = true
 		}
 	}
 	if !found {
-		t.Fatal("batch failure log with limit 500 not found")
+		t.Fatal("failed legacy symbol log not found")
 	}
 }
 

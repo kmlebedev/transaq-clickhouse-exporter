@@ -1193,6 +1193,30 @@ func TestOrderbookLegacyQuotesCompatibleAndNewPathNoClamp(t *testing.T) {
 	}
 }
 
+func TestEventDispatcherOrderbookDisabledIgnoresQuotesAndStatus(t *testing.T) {
+	fake := newObFakeConn()
+	useObFakeConn(t, fake)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	dispatcher := newEventDispatcher(ctx, exportConfig{}, nil, nil)
+	if err := dispatcher.Handle(obEvent(obSession1, 1, "TQCB", "BOND1",
+		obBid(99, 1, ""), obAsk(101, 1, ""))); err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatcher.Handle(obStatus(true, true, obSession1, "")); err != nil {
+		t.Fatal(err)
+	}
+	if err := dispatcher.Close(); err != nil {
+		t.Fatalf("disabled L2 dispatcher Close = %v", err)
+	}
+	if rows := fake.rowsFor(ChOrderbookEventsInsertQuery); len(rows) != 0 {
+		t.Fatalf("disabled L2 wrote orderbook events: %#v", rows)
+	}
+	if rows := fake.rowsFor(ChOrderbookSnapshotsInsertQuery); len(rows) != 0 {
+		t.Fatalf("disabled L2 wrote orderbook snapshots: %#v", rows)
+	}
+}
+
 func TestEventDispatcherOrderbookRecoverEscalatesWithoutResubscribe(t *testing.T) {
 	fake := newObFakeConn()
 	useObFakeConn(t, fake)
@@ -1393,7 +1417,9 @@ func TestRunExporterSessionOrderbookInsertErrorFailsSession(t *testing.T) {
 	t.Setenv(EnvOrderbookSnapshotMS, "60000")
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err := runExporterSession(ctx, &obFailingSession{}, exportConfig{})
+	err := runExporterSession(ctx, &obFailingSession{}, exportConfig{
+		OrderbookSymbols: []Symbol{{Board: "TQCB", SecCode: "BOND1"}},
+	})
 	if err == nil || !strings.Contains(err.Error(), "clickhouse insert failed") {
 		t.Fatalf("session error = %v, want orderbook insert failure", err)
 	}
