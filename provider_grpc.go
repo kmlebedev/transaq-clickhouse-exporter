@@ -673,6 +673,9 @@ func (s *grpcSession) sendSubscribeBatches(ctx context.Context, allTrades []int,
 				return fmt.Errorf("subscribe %s symbol %d/%d (secid %d): %w",
 					feed, i+1, len(items), item.SecId, err)
 			}
+			if len(items) > 1 && ((i+1)%500 == 0 || i+1 == len(items)) {
+				log.Infof("TRANSAQ subscribe %s: %d/%d symbols subscribed", feed, i+1, len(items))
+			}
 		}
 		return nil
 	}
