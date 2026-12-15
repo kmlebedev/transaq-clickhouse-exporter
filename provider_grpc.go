@@ -814,6 +814,7 @@ func tradeEventFromGRPC(trade commands.Trade) (TradeEvent, error) {
 		BuySell:      trade.BuySell,
 		OpenInterest: clampInt32(int64(trade.OpenInterest)),
 		Period:       trade.Period,
+		ReceivedAt:   time.Now(),
 	}, nil
 }
 

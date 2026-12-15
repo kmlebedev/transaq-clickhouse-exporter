@@ -21,14 +21,15 @@ const (
 // native client delivers one trade per event, and one insert per trade would be
 // both slow and hard on the server.
 type tradeBatcher struct {
-	ctx   context.Context
-	stop  chan struct{}
-	done  chan struct{}
-	once  sync.Once
-	mu    sync.Mutex
-	queue []tradeRow
-	wake  chan struct{}
-	flush time.Duration
+	ctx     context.Context
+	stop    chan struct{}
+	done    chan struct{}
+	once    sync.Once
+	mu      sync.Mutex
+	queue   []tradeRow
+	wake    chan struct{}
+	flush   time.Duration
+	latency *latencyTracer
 }
 
 func newTradeBatcher(ctx context.Context, flush time.Duration) *tradeBatcher {
@@ -51,7 +52,11 @@ func (b *tradeBatcher) Write(event TradeEvent) {
 		return
 	default:
 	}
-	b.queue = append(b.queue, tradeRowFromEvent(event))
+	row := tradeRowFromEvent(event)
+	if row.EnqueuedAt.IsZero() {
+		row.EnqueuedAt = time.Now()
+	}
+	b.queue = append(b.queue, row)
 	b.mu.Unlock()
 	select {
 	case b.wake <- struct{}{}:
@@ -94,6 +99,9 @@ func (b *tradeBatcher) flushBatch() {
 		if err != nil && b.ctx.Err() == nil {
 			log.Errorf("Insert TRANSAQ trades: %v", err)
 		}
+		if err == nil {
+			b.latency.Observe(rows, time.Now())
+		}
 	}
 }
 
@@ -110,6 +118,8 @@ func (b *tradeBatcher) flushPending(ctx context.Context) {
 		cancel()
 		if err != nil {
 			log.Errorf("Flush TRANSAQ trades: %v", err)
+		} else {
+			b.latency.Observe(rows, time.Now())
 		}
 	}
 }
@@ -163,6 +173,9 @@ func newEventDispatcher(parent context.Context, cfg exportConfig, sub Subscriber
 		quotes:     make(chan QuotesEvent, dispatcherBuffer),
 		quotations: make(chan QuotationEvent, dispatcherBuffer),
 		candles:    make(chan CandlesEvent, dispatcherBuffer),
+	}
+	if cfg.LatencyTrace {
+		dispatcher.trades.latency = newLatencyTracer()
 	}
 	startQueuedWorker(ctx, &dispatcher.wg, "quotes", dispatcher.quotes, func(ctx context.Context, event QuotesEvent) error {
 		return insertQuoteRows(ctx, quoteRowsFromEvent(event))
@@ -247,6 +260,7 @@ func (d *eventDispatcher) Close() {
 	}
 	d.wg.Wait()
 	d.trades.Close()
+	d.trades.latency.Flush(time.Now())
 }
 
 func logStatusEvent(event StatusEvent) {
@@ -274,6 +288,7 @@ func tradeRowFromEvent(event TradeEvent) tradeRow {
 		BuySell:      event.BuySell,
 		OpenInterest: event.OpenInterest,
 		Period:       event.Period,
+		ReceivedAt:   event.ReceivedAt,
 	}
 }
 

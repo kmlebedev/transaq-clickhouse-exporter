@@ -111,10 +111,44 @@ make rollback-staging    # вернуть .bak и перезапустить
   подписывается и не попадает в ленту; после изменения ликвидности или
   экспирации фьючерсов таймер обновит список в ближайший будний вечер.
 
-`EXPORT_SEC_CODES` намеренно пуст: котировки и история свечей не подписываются
-(L2 вне scope пункта `ofz-market/1.5`). `EXPORT_SEC_INFO_NAMES=ALL` оставлен,
-потому что `transaq_securities_info` — вход импортёра `ofz_issue_analytics`
-в проекте `clickhouse-import-rosstat`.
+`EXPORT_SEC_CODES` намеренно пуст: котировки не подписываются (L2 вне scope
+пункта `ofz-market/1.5`). `EXPORT_SEC_INFO_NAMES=ALL` оставлен, потому что
+`transaq_securities_info` — вход импортёра `ofz_issue_analytics` в проекте
+`clickhouse-import-rosstat`.
+
+Дневная история (`EXPORT_DAILY_HISTORY=true`, `EXPORT_DAILY_HISTORY_COUNT=3`)
+идёт по текущей вселенной через нативный `gethistorydata` с `period=86400` без
+подписки на `quotations`. Целевая дата определяется по самим ответам как
+последняя дата строго раньше сегодняшней по Москве; вставляются только свечи
+этой даты с `volume > 0`. 2026-12-15 staging загрузил 314 из 316 кандидатов за
+2026-12-14 (`period=5` — id дневного вида в `candlekinds`). Задание
+повторяется после смены даты; журнал содержит `Daily history <дата>: ...`.
+
+На staging включён `EXPORT_LATENCY_TRACE=true`: раз в минуту при наличии сделок
+в журнал пишется `LATENCY live_trades` с p50/p95/p99/max для задержек
+`feed_recv_ms`, `recv_enqueue_ms`, `receive_ack_ms`, `enqueue_ack_ms`.
+`SIGHUP` повторяет дневную загрузку в текущей сессии без переподключения.
+`deploy/staging/latency-experiment.sh` снимает окна baseline → SIGHUP-нагрузка →
+после нагрузки в торговую сессию; отчёт по умолчанию
+`/root/transaq-latency-report.txt`. `deploy-staging-check` показывает покрытие
+`transaq_candles` по периодам.
+
+Живой прогон на staging 2026-12-15 (основная сессия, 316 кандидатов,
+`count=3`, лимит 4 запроса, `EXPORT_LATENCY_TRACE=true`):
+
+- baseline 11:04–11:08 МСК: `receive_ack_ms` p50 ~0.29 с, p95 ~0.48 с,
+  p99 ~0.50 с; `feed_recv_ms` p50 ~0.65 с, p95 ~1.10 с, p99 ~1.17 с;
+- нагрузка по `SIGHUP` 11:08:46–11:10:06 (80 с, 314/316 загружено): полное
+  окно 11:09 МСК — `receive_ack_ms` p50 0.293 с, p95 0.494 с, p99 0.503 с,
+  max 0.503 с; `feed_recv_ms` p50 0.670 с, p95 1.107 с, p99 1.177 с,
+  max 1.279 с;
+- после нагрузки 11:12–11:16 МСК: `receive_ack_ms` p99 0.497–0.508 с;
+  `feed_recv_ms` p99 1.158–1.196 с.
+- сессия не переподключалась (тот же PID), окно сделок непрерывное, дублей
+  ключей `(board, sec_code, trade_no)` — 0. Существенного влияния на задержку
+  live-сделок в этом прогоне нет; на проде замер ещё не выполнялся.
+  `feed_recv_ms` включает секундную точность биржевого времени и смещение часов,
+  поэтому для сравнения окон важна разница, а не абсолют.
 
 ## Диагностика
 

@@ -148,6 +148,8 @@ type tradeRow struct {
 	BuySell      string
 	OpenInterest int32
 	Period       string
+	ReceivedAt   time.Time
+	EnqueuedAt   time.Time
 }
 
 // quoteRow is the transport-neutral row of transaq_quotes.

@@ -13,27 +13,33 @@ import (
 // exportConfig is the parsed EXPORT_* filter set. It is transport-neutral: the
 // same plan is executed by the native and the legacy gRPC provider.
 type exportConfig struct {
-	Boards         []string
-	AllTradesAll   bool
-	AllTradesCodes map[string]struct{}
-	Positions      bool
-	SecCodes       []string
-	SecInfoAll     bool
-	SecInfoNames   []string
-	PeriodSeconds  []string
-	CandleCount    int
-	UniverseFile   string
+	Boards          []string
+	AllTradesAll    bool
+	AllTradesCodes  map[string]struct{}
+	Positions       bool
+	SecCodes        []string
+	SecInfoAll      bool
+	SecInfoNames    []string
+	PeriodSeconds   []string
+	CandleCount     int
+	UniverseFile    string
+	DailyHistory    bool
+	DailyHistoryCnt int
+	LatencyTrace    bool
 }
 
 // exportConfigFromEnv reads the filters exactly as the pre-provider code did.
 func exportConfigFromEnv() exportConfig {
 	universe := exportUniverseFromEnv()
 	cfg := exportConfig{
-		Boards:         universe.boards,
-		AllTradesAll:   universe.all,
-		AllTradesCodes: universe.codes,
-		Positions:      universe.positions,
-		CandleCount:    ExportCandleCount,
+		Boards:          universe.boards,
+		AllTradesAll:    universe.all,
+		AllTradesCodes:  universe.codes,
+		Positions:       universe.positions,
+		CandleCount:     ExportCandleCount,
+		DailyHistory:    envBool("EXPORT_DAILY_HISTORY"),
+		DailyHistoryCnt: defaultDailyHistoryCount,
+		LatencyTrace:    envBool("EXPORT_LATENCY_TRACE"),
 	}
 	if codes := os.Getenv("EXPORT_SEC_CODES"); codes != "" {
 		cfg.SecCodes = strings.Split(codes, ",")
@@ -48,7 +54,23 @@ func exportConfigFromEnv() exportConfig {
 	if count, err := strconv.Atoi(os.Getenv("EXPORT_CANDLE_COUNT")); err == nil && count > -2 {
 		cfg.CandleCount = count
 	}
+	if count, err := strconv.Atoi(os.Getenv("EXPORT_DAILY_HISTORY_COUNT")); err == nil && count > 0 && count <= 65535 {
+		cfg.DailyHistoryCnt = count
+	}
 	return cfg
+}
+
+func envBool(name string) bool {
+	value, err := strconv.ParseBool(strings.TrimSpace(os.Getenv(name)))
+	if err == nil {
+		return value
+	}
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "yes", "on", "1":
+		return true
+	default:
+		return false
+	}
 }
 
 // loadExportConfig reads the environment filters and, when EXPORT_UNIVERSE_FILE

@@ -192,6 +192,7 @@ type TradeEvent struct {
 	BuySell      string
 	OpenInterest int32
 	Period       string
+	ReceivedAt   time.Time
 }
 
 func (TradeEvent) isEvent() {}

@@ -194,6 +194,30 @@ func runExporterSession(ctx context.Context, session Session, cfg exportConfig) 
 			log.Debugf("provider %T cannot serve history; %d requests skipped", session, len(plan.History))
 		}
 	}
+	if hasCatalog && cfg.DailyHistory && len(plan.AllTrades) > 0 {
+		if source, ok := session.(HistorySource); ok {
+			if kind, found := dailyCandleKind(catalogSource.Catalog().CandleKinds); found {
+				historyWG.Add(1)
+				go func() {
+					defer historyWG.Done()
+					runDailyHistoryLoop(
+						historyCtx,
+						source,
+						plan.AllTrades,
+						kind,
+						cfg.DailyHistoryCnt,
+						defaultHistoryTimeout,
+						time.Now,
+						dispatcher.WriteCandles,
+					)
+				}()
+			} else {
+				log.Warn("Daily history enabled, but catalog has no candle kind with period=86400")
+			}
+		} else {
+			log.Debugf("provider %T cannot serve daily history; %d candidates skipped", session, len(plan.AllTrades))
+		}
+	}
 
 	stopCatalogLog := startCatalogLogger(ctx, catalogSource, hasCatalog, subscribedIDs, cfg)
 	defer stopCatalogLog()
@@ -220,12 +244,7 @@ func runHistoryRequests(ctx context.Context, source HistorySource, plan exportPl
 		go func() {
 			defer workers.Done()
 			for request := range queue {
-				candles, err := source.History(ctx, HistoryRequest{
-					Symbol: request.Security.Symbol(),
-					Period: request.Kind.ID,
-					Count:  count,
-					Reset:  reset,
-				})
+				candles, err := historyWithRetry(ctx, source, request, count, reset, defaultHistoryTimeout)
 				if err != nil {
 					if ctx.Err() == nil {
 						log.Warnf("gethistorydata %s period %d: %v", request.Security.Symbol(), request.Kind.ID, err)
@@ -251,6 +270,15 @@ func runHistoryRequests(ctx context.Context, source HistorySource, plan exportPl
 	}
 	close(queue)
 	workers.Wait()
+}
+
+func dailyCandleKind(kinds []CandleKind) (CandleKind, bool) {
+	for _, kind := range kinds {
+		if kind.Period == 86400 {
+			return kind, true
+		}
+	}
+	return CandleKind{}, false
 }
 
 // startCatalogLogger logs the catalog summary at session start and then once

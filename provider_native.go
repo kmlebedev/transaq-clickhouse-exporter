@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -111,19 +112,36 @@ func nativeConfigFromEnv() (native.ClientConfig, error) {
 	case port == "":
 		return native.ClientConfig{}, errors.New("TC_PORT is required for the native provider")
 	}
+	historyConcurrency, err := nativeHistoryConcurrencyFromEnv()
+	if err != nil {
+		return native.ClientConfig{}, err
+	}
 	return native.ClientConfig{
-		Address:        net.JoinHostPort(host, port),
-		Login:          login,
-		Password:       password,
-		MicexRegisters: true,
-		RqDelay:        nativeRqDelay,
-		SessionTimeout: nativeSessionTimeout,
-		RequestTimeout: nativeRequestTimeout,
+		Address:            net.JoinHostPort(host, port),
+		Login:              login,
+		Password:           password,
+		MicexRegisters:     true,
+		RqDelay:            nativeRqDelay,
+		SessionTimeout:     nativeSessionTimeout,
+		RequestTimeout:     nativeRequestTimeout,
+		HistoryConcurrency: historyConcurrency,
 		// Stored by the native client; periodic position push timers are not
 		// implemented yet, so positions arrive at load and on change only.
 		PushULimits:   nativePushPeriod,
 		PushPosEquity: nativePushPeriod,
 	}, nil
+}
+
+func nativeHistoryConcurrencyFromEnv() (int, error) {
+	value := os.Getenv("TRANSAQ_HISTORY_CONCURRENCY")
+	if value == "" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(value)
+	if err != nil || n < -1 {
+		return 0, fmt.Errorf("TRANSAQ_HISTORY_CONCURRENCY must be -1 or a non-negative integer, got %q", value)
+	}
+	return n, nil
 }
 
 func init() { RegisterProvider(backendNative, newNativeProvider) }
@@ -352,6 +370,7 @@ func (s *nativeSession) normalize(event model.Event) (Event, bool) {
 			BuySell:      byteString(event.BuySell),
 			OpenInterest: clampInt32(event.OpenInterest),
 			Period:       byteString(event.Period),
+			ReceivedAt:   time.Now(),
 		}, true
 	case *model.Quotes:
 		levels := make([]QuoteLevel, 0, len(event.Levels))
