@@ -37,12 +37,12 @@ jobs:
           args: --latest --strip header
           github_token: ${{ secrets.GITHUB_TOKEN }}
         env:
-          OUTPUT: release-notes.md
+          OUTPUT: ${{ runner.temp }}/release-notes.md
 
       - name: Release
         uses: goreleaser/goreleaser-action@v6
         with:
           version: "~> v2"
-          args: release --clean --release-notes release-notes.md
+          args: release --clean --release-notes ${{ runner.temp }}/release-notes.md
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
