@@ -104,6 +104,19 @@
 - Native-клиент сам отбрасывает повторные сделки (дедупликация по `board/seccode/tradeno`);
   счётчик `TRANSAQ native stats: ... duplicates=...` показывает, сколько отброшено.
 
+## Релизы
+
+Релиз собирается по тегу `vX.Y.Z` workflow [`.github/workflows/release.yml`](.github/workflows/release.yml):
+`go test -race` и `go vet`, changelog из Conventional Commits (`.cliff.toml`) и `goreleaser`
+(`.goreleaser.yaml`). В GitHub Release попадают архивы
+`transaq-clickhouse-exporter_<версия>_linux_{amd64,arm64}.tar.gz` (в каждом
+`transaq-clickhouse-exporter` и `transaq-universe`), `SHA256SUMS` и changelog в описании.
+
+Штатный деплой staging (`palmshell`) выполняется из репозитория `rosstat-infra`
+(`ansible-playbook -i ansible/inventory.yml ansible/site.yml`): роль `transaq_exporter`
+ставит бинари из релиза закреплённой версии с проверкой sha256, юниты и конфиги. Старые
+`make deploy-staging*` из экспортёра устарели (см. `deploy/staging/README.md`).
+
 ## Сборка и деплой
 
 ```bash
@@ -115,7 +128,8 @@ make universe-check   # проверить актуальность локаль
 ```
 
 `GOWORK=off` обязателен: локальный `go.work` подключает соседнее дерево `../txmlconnector`, а на
-стенд должен уходить модуль, прибитый в `go.mod`. Версия `txmlconnector` в `go.mod` — та, где
-появился пакет `native/`.
+стенд должен уходить модуль, прибитый в `go.mod`. Версия `txmlconnector-native` в `go.mod` —
+релизный тег `github.com/kmlebedev/txmlconnector-native`; `txmlconnector` закреплён
+псевдоверсией до отдельного решения по его релизу.
 
 Деплой на staging и откат — `deploy/staging/README.md`.
