@@ -1,5 +1,11 @@
 # Деплой `transaq-clickhouse-exporter` на `palmshell`
 
+> **Штатный деплой** выполняется через Ansible из репозитория `rosstat-infra`:
+> `ansible-playbook -i ansible/inventory.yml ansible/site.yml` (роль `transaq_exporter`,
+> бинари из закреплённого GitHub Release с проверкой sha256). Цели `make deploy-staging*`
+> ниже устарели и оставлены для ручных/диагностических сценариев; `make rollback-staging`
+> и `deploy-staging-check` по-прежнему полезны для отката и проверки состояния.
+
 Экспортёр — обычный linux/amd64-бинарник без CGO. По умолчанию он подключается
 к TRANSAQ напрямую native-клиентом (`TRANSAQ_BACKEND=native`) и пишет ленту
 сделок в ClickHouse; legacy-режим `TRANSAQ_BACKEND=grpc` говорит с

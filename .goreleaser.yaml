@@ -1,0 +1,40 @@
+# goreleaser v2: linux/amd64 и linux/arm64 архивы экспортёра и transaq-universe,
+# SHA256SUMS и changelog из черновика release-notes.md (git-cliff) для релиза по тегу v*.
+# После правки выполнить "goreleaser check".
+version: 2
+
+project_name: transaq-clickhouse-exporter
+
+before:
+  hooks:
+    - env GOWORK=off go mod download
+
+builds:
+  - id: transaq-clickhouse-exporter
+    main: .
+    binary: transaq-clickhouse-exporter
+    env: [CGO_ENABLED=0, GOWORK=off]
+    goos: [linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags: [-s -w]
+  - id: transaq-universe
+    main: ./cmd/universe
+    binary: transaq-universe
+    env: [CGO_ENABLED=0, GOWORK=off]
+    goos: [linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags: [-s -w]
+
+archives:
+  - formats: [tar.gz]
+    name_template: '{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}'
+    files: [README.md]
+
+checksum:
+  name_template: SHA256SUMS
+
+release:
+  draft: false
+  prerelease: auto
